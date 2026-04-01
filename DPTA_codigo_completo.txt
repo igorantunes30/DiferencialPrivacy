@@ -1,0 +1,4222 @@
+
+================================================================================
+ARQUIVO: dataset\generate_cifar10.py
+================================================================================
+
+# PFLlib: Personalized Federated Learning Algorithm Library
+# Copyright (C) 2021  Jianqing Zhang
+
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+
+# You should have received a copy of the GNU General Public License along
+# with this program; if not, write to the Free Software Foundation, Inc.,
+# 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+
+import numpy as np
+import os
+import sys
+import random
+import torch
+import torchvision
+import torchvision.transforms as transforms
+from utils.dataset_utils import check, separate_data, split_data, save_file
+
+
+random.seed(1)
+np.random.seed(1)
+num_clients = 20
+dir_path = "Cifar10/"
+
+
+# Allocate data to users
+def generate_cifar10(dir_path, num_clients, niid, balance, partition):
+    if not os.path.exists(dir_path):
+        os.makedirs(dir_path)
+        
+    # Setup directory for train/test data
+    config_path = dir_path + "config.json"
+    train_path = dir_path + "train/"
+    test_path = dir_path + "test/"
+
+    if check(config_path, train_path, test_path, num_clients, niid, balance, partition):
+        return
+        
+    # Get Cifar10 data
+    transform = transforms.Compose(
+        [transforms.ToTensor(), transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5))])
+
+    trainset = torchvision.datasets.CIFAR10(
+        root=dir_path+"rawdata", train=True, download=True, transform=transform)
+    testset = torchvision.datasets.CIFAR10(
+        root=dir_path+"rawdata", train=False, download=True, transform=transform)
+    trainloader = torch.utils.data.DataLoader(
+        trainset, batch_size=len(trainset.data), shuffle=False)
+    testloader = torch.utils.data.DataLoader(
+        testset, batch_size=len(testset.data), shuffle=False)
+
+    for _, train_data in enumerate(trainloader, 0):
+        trainset.data, trainset.targets = train_data
+    for _, test_data in enumerate(testloader, 0):
+        testset.data, testset.targets = test_data
+
+    dataset_image = []
+    dataset_label = []
+
+    dataset_image.extend(trainset.data.cpu().detach().numpy())
+    dataset_image.extend(testset.data.cpu().detach().numpy())
+    dataset_label.extend(trainset.targets.cpu().detach().numpy())
+    dataset_label.extend(testset.targets.cpu().detach().numpy())
+    dataset_image = np.array(dataset_image)
+    dataset_label = np.array(dataset_label)
+
+    num_classes = len(set(dataset_label))
+    print(f'Number of classes: {num_classes}')
+
+    # dataset = []
+    # for i in range(num_classes):
+    #     idx = dataset_label == i
+    #     dataset.append(dataset_image[idx])
+
+    X, y, statistic = separate_data((dataset_image, dataset_label), num_clients, num_classes,  
+                                    niid, balance, partition, class_per_client=2)
+    train_data, test_data = split_data(X, y)
+    save_file(config_path, train_path, test_path, train_data, test_data, num_clients, num_classes, 
+        statistic, niid, balance, partition)
+
+
+if __name__ == "__main__":
+    niid = True if sys.argv[1] == "noniid" else False
+    balance = True if sys.argv[2] == "balance" else False
+    partition = sys.argv[3] if sys.argv[3] != "-" else None
+
+    generate_cifar10(dir_path, num_clients, niid, balance, partition)
+
+
+================================================================================
+ARQUIVO: dataset\utils\dataset_utils.py
+================================================================================
+
+# PFLlib: Personalized Federated Learning Algorithm Library
+# Copyright (C) 2021  Jianqing Zhang
+
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+
+# You should have received a copy of the GNU General Public License along
+# with this program; if not, write to the Free Software Foundation, Inc.,
+# 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+
+import os
+import ujson
+import numpy as np
+import gc
+from sklearn.model_selection import train_test_split
+
+batch_size = 10
+train_ratio = 0.75 # merge original training set and test set, then split it manually. 
+alpha = 0.1 # for Dirichlet distribution
+
+def check(config_path, train_path, test_path, num_clients, niid=False, 
+        balance=True, partition=None):
+    # check existing dataset
+    if os.path.exists(config_path):
+        with open(config_path, 'r') as f:
+            config = ujson.load(f)
+        if config['num_clients'] == num_clients and \
+            config['non_iid'] == niid and \
+            config['balance'] == balance and \
+            config['partition'] == partition and \
+            config['alpha'] == alpha and \
+            config['batch_size'] == batch_size:
+            print("\nDataset already generated.\n")
+            return True
+
+    dir_path = os.path.dirname(train_path)
+    if not os.path.exists(dir_path):
+        os.makedirs(dir_path)
+    dir_path = os.path.dirname(test_path)
+    if not os.path.exists(dir_path):
+        os.makedirs(dir_path)
+
+    return False
+
+def separate_data(data, num_clients, num_classes, niid=False, balance=False, partition=None, class_per_client=None):
+    X = [[] for _ in range(num_clients)]
+    y = [[] for _ in range(num_clients)]
+    statistic = [[] for _ in range(num_clients)]
+
+    dataset_content, dataset_label = data
+    # guarantee that each client must have at least one batch of data for testing. 
+    least_samples = int(min(batch_size / (1-train_ratio), len(dataset_label) / num_clients / 2))
+
+    dataidx_map = {}
+
+    if not niid:
+        partition = 'pat'
+        class_per_client = num_classes
+
+    if partition == 'pat':
+        idxs = np.array(range(len(dataset_label)))
+        idx_for_each_class = []
+        for i in range(num_classes):
+            idx_for_each_class.append(idxs[dataset_label == i])
+
+        class_num_per_client = [class_per_client for _ in range(num_clients)]
+        for i in range(num_classes):
+            selected_clients = []
+            for client in range(num_clients):
+                if class_num_per_client[client] > 0:
+                    selected_clients.append(client)
+            selected_clients = selected_clients[:int(np.ceil((num_clients/num_classes)*class_per_client))]
+
+            num_all_samples = len(idx_for_each_class[i])
+            num_selected_clients = len(selected_clients)
+            num_per = num_all_samples / num_selected_clients
+            if balance:
+                num_samples = [int(num_per) for _ in range(num_selected_clients-1)]
+            else:
+                num_samples = np.random.randint(max(num_per/10, least_samples/num_classes), num_per, num_selected_clients-1).tolist()
+            num_samples.append(num_all_samples-sum(num_samples))
+
+            idx = 0
+            for client, num_sample in zip(selected_clients, num_samples):
+                if client not in dataidx_map.keys():
+                    dataidx_map[client] = idx_for_each_class[i][idx:idx+num_sample]
+                else:
+                    dataidx_map[client] = np.append(dataidx_map[client], idx_for_each_class[i][idx:idx+num_sample], axis=0)
+                idx += num_sample
+                class_num_per_client[client] -= 1
+
+    elif partition == "dir":
+        # https://github.com/IBM/probabilistic-federated-neural-matching/blob/master/experiment.py
+        min_size = 0
+        K = num_classes
+        N = len(dataset_label)
+
+        try_cnt = 1
+        while min_size < least_samples:
+            if try_cnt > 1:
+                print(f'Client data size does not meet the minimum requirement {least_samples}. Try allocating again for the {try_cnt}-th time.')
+
+            idx_batch = [[] for _ in range(num_clients)]
+            for k in range(K):
+                idx_k = np.where(dataset_label == k)[0]
+                np.random.shuffle(idx_k)
+                proportions = np.random.dirichlet(np.repeat(alpha, num_clients))
+                proportions = np.array([p*(len(idx_j)<N/num_clients) for p,idx_j in zip(proportions,idx_batch)])
+                proportions = proportions/proportions.sum()
+                proportions = (np.cumsum(proportions)*len(idx_k)).astype(int)[:-1]
+                idx_batch = [idx_j + idx.tolist() for idx_j,idx in zip(idx_batch,np.split(idx_k,proportions))]
+                min_size = min([len(idx_j) for idx_j in idx_batch])
+            try_cnt += 1
+
+        for j in range(num_clients):
+            dataidx_map[j] = idx_batch[j]
+    else:
+        raise NotImplementedError
+
+    # assign data
+    for client in range(num_clients):
+        idxs = dataidx_map[client]
+        X[client] = dataset_content[idxs]
+        y[client] = dataset_label[idxs]
+
+        for i in np.unique(y[client]):
+            statistic[client].append((int(i), int(sum(y[client]==i))))
+            
+
+    del data
+    # gc.collect()
+
+    for client in range(num_clients):
+        print(f"Client {client}\t Size of data: {len(X[client])}\t Labels: ", np.unique(y[client]))
+        print(f"\t\t Samples of labels: ", [i for i in statistic[client]])
+        print("-" * 50)
+
+    return X, y, statistic
+
+
+def split_data(X, y):
+    # Split dataset
+    train_data, test_data = [], []
+    num_samples = {'train':[], 'test':[]}
+
+    for i in range(len(y)):
+        X_train, X_test, y_train, y_test = train_test_split(
+            X[i], y[i], train_size=train_ratio, shuffle=True)
+
+        train_data.append({'x': X_train, 'y': y_train})
+        num_samples['train'].append(len(y_train))
+        test_data.append({'x': X_test, 'y': y_test})
+        num_samples['test'].append(len(y_test))
+
+    print("Total number of samples:", sum(num_samples['train'] + num_samples['test']))
+    print("The number of train samples:", num_samples['train'])
+    print("The number of test samples:", num_samples['test'])
+    print()
+    del X, y
+    # gc.collect()
+
+    return train_data, test_data
+
+def save_file(config_path, train_path, test_path, train_data, test_data, num_clients, 
+                num_classes, statistic, niid=False, balance=True, partition=None):
+    config = {
+        'num_clients': num_clients, 
+        'num_classes': num_classes, 
+        'non_iid': niid, 
+        'balance': balance, 
+        'partition': partition, 
+        'Size of samples for labels in clients': statistic, 
+        'alpha': alpha, 
+        'batch_size': batch_size, 
+    }
+
+    # gc.collect()
+    print("Saving to disk.\n")
+
+    for idx, train_dict in enumerate(train_data):
+        with open(train_path + str(idx) + '.npz', 'wb') as f:
+            np.savez_compressed(f, data=train_dict)
+    for idx, test_dict in enumerate(test_data):
+        with open(test_path + str(idx) + '.npz', 'wb') as f:
+            np.savez_compressed(f, data=test_dict)
+    with open(config_path, 'w') as f:
+        ujson.dump(config, f)
+
+    print("Finish generating dataset.\n")
+
+
+
+================================================================================
+ARQUIVO: dataset\utils\HAR_utils.py
+================================================================================
+
+# PFLlib: Personalized Federated Learning Algorithm Library
+# Copyright (C) 2021  Jianqing Zhang
+
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+
+# You should have received a copy of the GNU General Public License along
+# with this program; if not, write to the Free Software Foundation, Inc.,
+# 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+
+# https://github.com/jindongwang/Deep-learning-activity-recognition/blob/master/pytorch/data_preprocess.py
+import numpy as np
+import ujson
+import numpy as np
+import gc
+from sklearn.model_selection import train_test_split
+
+train_size = 0.75
+
+# This is for parsing the X data, you can ignore it if you do not need preprocessing
+def format_data_x(datafile):
+    x_data = None
+    for item in datafile:
+        item_data = np.loadtxt(item, dtype=np.float32)
+        if x_data is None:
+            x_data = np.zeros((len(item_data), 1))
+        x_data = np.hstack((x_data, item_data))
+    x_data = x_data[:, 1:]
+    # print(x_data.shape)
+    X = None
+    for i in range(len(x_data)):
+        row = np.asarray(x_data[i, :])
+        row = row.reshape(9, 128).T
+        if X is None:
+            X = np.zeros((len(x_data), 128, 9))
+        X[i] = row
+    # print(X.shape)
+    return X
+
+
+# This is for parsing the Y data, you can ignore it if you do not need preprocessing
+def format_data_y(datafile):
+    return np.loadtxt(datafile, dtype=np.int32) - 1
+
+
+def read_ids(datafile):
+    return np.loadtxt(datafile, dtype=np.int32)
+
+
+# =======================================================================================
+def split_data(X, y):
+    # Split dataset
+    train_data, test_data = [], []
+    num_samples = {'train':[], 'test':[]}
+
+    for i in range(len(y)):
+        X_train, X_test, y_train, y_test = train_test_split(
+            X[i], y[i], train_size=train_size, shuffle=True)
+
+        train_data.append({'x': X_train, 'y': y_train})
+        num_samples['train'].append(len(y_train))
+        test_data.append({'x': X_test, 'y': y_test})
+        num_samples['test'].append(len(y_test))
+    
+    print("Total number of samples:", sum(num_samples['train'] + num_samples['test']))
+    print("The number of train samples:", num_samples['train'])
+    print("The number of test samples:", num_samples['test'])
+    print()
+    del X, y
+    # gc.collect()
+
+    return train_data, test_data
+
+def save_file(config_path, train_path, test_path, train_data, test_data, num_clients, num_classes, statistic):
+    config = {
+        'num_clients': num_clients, 
+        'num_classes': num_classes, 
+        'Size of samples for labels in clients': statistic, 
+    }
+
+    # gc.collect()
+    print("Saving to disk.\n")
+
+    for idx, train_dict in enumerate(train_data):
+        with open(train_path + str(idx) + '.npz', 'wb') as f:
+            np.savez_compressed(f, data=train_dict)
+    for idx, test_dict in enumerate(test_data):
+        with open(test_path + str(idx) + '.npz', 'wb') as f:
+            np.savez_compressed(f, data=test_dict)
+    with open(config_path, 'w') as f:
+        ujson.dump(config, f)
+
+    print("Finish generating dataset.\n")
+
+
+================================================================================
+ARQUIVO: dataset\utils\language_utils.py
+================================================================================
+
+"""Utils for language models."""
+
+import re
+import numpy as np
+import json
+
+
+# ------------------------
+# utils for shakespeare dataset
+
+ALL_LETTERS = "\n !\"&'(),-.0123456789:;>?ABCDEFGHIJKLMNOPQRSTUVWXYZ[]abcdefghijklmnopqrstuvwxyz}"
+NUM_LETTERS = len(ALL_LETTERS)
+print('num of letters:', NUM_LETTERS)
+
+
+def letter_to_index(letter):
+    '''returns one-hot representation of given letter
+    '''
+    index = ALL_LETTERS.find(letter)
+    return index
+
+def _one_hot(index, size):
+    '''returns one-hot vector with given size and value 1 at given index
+    '''
+    vec = [0 for _ in range(size)]
+    vec[int(index)] = 1
+    return vec
+
+
+def letter_to_vec(letter):
+    '''returns one-hot representation of given letter
+    '''
+    index = ALL_LETTERS.find(letter)
+    return _one_hot(index, NUM_LETTERS)
+
+
+def word_to_indices(word):
+    '''returns a list of character indices
+
+    Args:
+        word: string
+    
+    Return:
+        indices: int list with length len(word)
+    '''
+    indices = []
+    for c in word:
+        indices.append(ALL_LETTERS.find(c))
+    return indices
+
+
+# ------------------------
+# utils for sent140 dataset
+
+
+def split_line(line):
+    '''split given line/phrase into list of words
+
+    Args:
+        line: string representing phrase to be split
+    
+    Return:
+        list of strings, with each string representing a word
+    '''
+    return re.findall(r"[\w']+|[.,!?;]", line)
+
+
+def _word_to_index(word, indd):
+    '''returns index of given word based on given lookup dictionary
+
+    returns the length of the lookup dictionary if word not found
+
+    Args:
+        word: string
+        indd: dictionary with string words as keys and int indices as values
+    '''
+    if word in indd:
+        return indd[word]
+    else:
+        return len(indd)
+
+
+def line_to_indices(line, word2id, max_words=25):
+    '''converts given phrase into list of word indices
+    
+    if the phrase has more than max_words words, returns a list containing
+    indices of the first max_words words
+    if the phrase has less than max_words words, repeatedly appends integer 
+    representing unknown index to returned list until the list's length is 
+    max_words
+
+    Args:
+        line: string representing phrase/sequence of words
+        word2id: dictionary with string words as keys and int indices as values
+        max_words: maximum number of word indices in returned list
+
+    Return:
+        indl: list of word indices, one index for each word in phrase
+    '''
+    unk_id = len(word2id)
+    line_list = split_line(line) # split phrase in words
+    indl = [word2id[w] if w in word2id else unk_id for w in line_list[:max_words]]
+    indl += [unk_id]*(max_words-len(indl))
+    return indl
+
+
+def bag_of_words(line, vocab):
+    '''returns bag of words representation of given phrase using given vocab
+
+    Args:
+        line: string representing phrase to be parsed
+        vocab: dictionary with words as keys and indices as values
+
+    Return:
+        integer list
+    '''
+    bag = [0]*len(vocab)
+    words = split_line(line)
+    for w in words:
+        if w in vocab:
+            bag[vocab[w]] += 1
+    return bag
+
+
+def get_word_emb_arr(path):
+    with open(path, 'r') as inf:
+        embs = json.load(inf)
+    vocab = embs['vocab']
+    word_emb_arr = np.array(embs['emba'])
+    indd = {}
+    for i in range(len(vocab)):
+        indd[vocab[i]] = i
+    vocab = {w: i for i, w in enumerate(embs['vocab'])}
+    return word_emb_arr, indd, vocab
+
+
+def val_to_vec(size, val):
+    """Converts target into one-hot.
+
+    Args:
+        size: Size of vector.
+        val: Integer in range [0, size].
+    Returns:
+         vec: one-hot vector with a 1 in the val element.
+    """
+    assert 0 <= val < size
+    vec = [0 for _ in range(size)]
+    vec[int(val)] = 1
+    return vec
+
+
+
+================================================================================
+ARQUIVO: system\get_mean_std.py
+================================================================================
+
+# PFLlib: Personalized Federated Learning Algorithm Library
+# Copyright (C) 2021  Jianqing Zhang
+
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+
+# You should have received a copy of the GNU General Public License along
+# with this program; if not, write to the Free Software Foundation, Inc.,
+# 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+
+from statistics import mean
+import numpy as np
+
+file_name = input() + '.out'
+
+acc = []
+
+with open(file_name, 'r') as f:
+    is_best = False
+    for l in f.readlines():
+        if is_best:
+            acc.append(float(l))
+            is_best = False
+        elif 'Best accuracy' in l:
+            is_best = True
+
+print(acc)
+print(mean(acc)*100, np.std(acc)*100)
+
+
+
+================================================================================
+ARQUIVO: system\main.py
+================================================================================
+
+# PFLlib: Personalized Federated Learning Algorithm Library
+# Copyright (C) 2021  Jianqing Zhang
+
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+
+# You should have received a copy of the GNU General Public License along
+# with this program; if not, write to the Free Software Foundation, Inc.,
+# 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+
+#!/usr/bin/env python
+import copy
+import torch
+import argparse
+import os
+import time
+import warnings
+import numpy as np
+import torchvision
+import logging
+
+from flcore.servers.serveravg import FedAvg
+from flcore.servers.serverpFedMe import pFedMe
+from flcore.servers.serverperavg import PerAvg
+from flcore.servers.serverprox import FedProx
+from flcore.servers.serverfomo import FedFomo
+from flcore.servers.serveramp import FedAMP
+from flcore.servers.servermtl import FedMTL
+from flcore.servers.serverlocal import Local
+from flcore.servers.serverper import FedPer
+from flcore.servers.serverapfl import APFL
+from flcore.servers.serverditto import Ditto
+from flcore.servers.serverrep import FedRep
+from flcore.servers.serverphp import FedPHP
+from flcore.servers.serverbn import FedBN
+from flcore.servers.serverrod import FedROD
+from flcore.servers.serverproto import FedProto
+from flcore.servers.serverdyn import FedDyn
+from flcore.servers.servermoon import MOON
+from flcore.servers.serverbabu import FedBABU
+from flcore.servers.serverapple import APPLE
+from flcore.servers.servergen import FedGen
+from flcore.servers.serverscaffold import SCAFFOLD
+from flcore.servers.serverdistill import FedDistill
+from flcore.servers.serverala import FedALA
+from flcore.servers.serverpac import FedPAC
+from flcore.servers.serverlg import LG_FedAvg
+from flcore.servers.servergc import FedGC
+from flcore.servers.serverfml import FML
+from flcore.servers.serverkd import FedKD
+from flcore.servers.serverpcl import FedPCL
+from flcore.servers.servercp import FedCP
+from flcore.servers.servergpfl import GPFL
+from flcore.servers.serverntd import FedNTD
+from flcore.servers.servergh import FedGH
+from flcore.servers.serveravgDBE import FedAvgDBE
+
+from flcore.trainmodel.models import *
+
+from flcore.trainmodel.bilstm import *
+from flcore.trainmodel.resnet import *
+from flcore.trainmodel.alexnet import *
+from flcore.trainmodel.mobilenet_v2 import *
+from flcore.trainmodel.transformer import *
+
+from utils.result_utils import average_data
+from utils.mem_utils import MemReporter
+
+logger = logging.getLogger()
+logger.setLevel(logging.ERROR)
+
+warnings.simplefilter("ignore")
+torch.manual_seed(0)
+
+# hyper-params for Text tasks
+vocab_size = 98635   #98635 for AG_News and 399198 for Sogou_News
+max_len=200
+emb_dim=32
+
+def run(args):
+
+    time_list = []
+    reporter = MemReporter()
+    model_str = args.model
+
+    for i in range(args.prev, args.times):
+        print(f"\n============= Running time: {i}th =============")
+        print("Creating server and clients ...")
+        start = time.time()
+
+        # Generate args.model
+        if model_str == "mlr": # convex
+            if "mnist" in args.dataset:
+                args.model = Mclr_Logistic(1*28*28, num_classes=args.num_classes).to(args.device)
+            elif "Cifar10" in args.dataset:
+                args.model = Mclr_Logistic(3*32*32, num_classes=args.num_classes).to(args.device)
+            else:
+                args.model = Mclr_Logistic(60, num_classes=args.num_classes).to(args.device)
+
+        elif model_str == "cnn": # non-convex
+            if "mnist" in args.dataset:
+                args.model = FedAvgCNN(in_features=1, num_classes=args.num_classes, dim=1024).to(args.device)
+            elif "Cifar10" in args.dataset:
+                args.model = FedAvgCNN(in_features=3, num_classes=args.num_classes, dim=1600).to(args.device)
+            elif "omniglot" in args.dataset:
+                args.model = FedAvgCNN(in_features=1, num_classes=args.num_classes, dim=33856).to(args.device)
+                # args.model = CifarNet(num_classes=args.num_classes).to(args.device)
+            elif "Digit5" in args.dataset:
+                args.model = Digit5CNN().to(args.device)
+            else:
+                args.model = FedAvgCNN(in_features=3, num_classes=args.num_classes, dim=10816).to(args.device)
+
+        elif model_str == "dnn": # non-convex
+            if "mnist" in args.dataset:
+                args.model = DNN(1*28*28, 100, num_classes=args.num_classes).to(args.device)
+            elif "Cifar10" in args.dataset:
+                args.model = DNN(3*32*32, 100, num_classes=args.num_classes).to(args.device)
+            else:
+                args.model = DNN(60, 20, num_classes=args.num_classes).to(args.device)
+        
+        elif model_str == "resnet":
+            args.model = torchvision.models.resnet18(pretrained=False, num_classes=args.num_classes).to(args.device)
+            
+            # args.model = torchvision.models.resnet18(pretrained=True).to(args.device)
+            # feature_dim = list(args.model.fc.parameters())[0].shape[1]
+            # args.model.fc = nn.Linear(feature_dim, args.num_classes).to(args.device)
+            
+            # args.model = resnet18(num_classes=args.num_classes, has_bn=True, bn_block_num=4).to(args.device)
+        
+        elif model_str == "resnet10":
+            args.model = resnet10(num_classes=args.num_classes).to(args.device)
+        
+        elif model_str == "resnet34":
+            args.model = torchvision.models.resnet34(pretrained=False, num_classes=args.num_classes).to(args.device)
+
+        elif model_str == "alexnet":
+            args.model = alexnet(pretrained=False, num_classes=args.num_classes).to(args.device)
+            
+            # args.model = alexnet(pretrained=True).to(args.device)
+            # feature_dim = list(args.model.fc.parameters())[0].shape[1]
+            # args.model.fc = nn.Linear(feature_dim, args.num_classes).to(args.device)
+            
+        elif model_str == "googlenet":
+            args.model = torchvision.models.googlenet(pretrained=False, aux_logits=False, 
+                                                      num_classes=args.num_classes).to(args.device)
+            
+            # args.model = torchvision.models.googlenet(pretrained=True, aux_logits=False).to(args.device)
+            # feature_dim = list(args.model.fc.parameters())[0].shape[1]
+            # args.model.fc = nn.Linear(feature_dim, args.num_classes).to(args.device)
+
+        elif model_str == "mobilenet_v2":
+            args.model = mobilenet_v2(pretrained=False, num_classes=args.num_classes).to(args.device)
+            
+            # args.model = mobilenet_v2(pretrained=True).to(args.device)
+            # feature_dim = list(args.model.fc.parameters())[0].shape[1]
+            # args.model.fc = nn.Linear(feature_dim, args.num_classes).to(args.device)
+            
+        elif model_str == "lstm":
+            args.model = LSTMNet(hidden_dim=emb_dim, vocab_size=vocab_size, num_classes=args.num_classes).to(args.device)
+
+        elif model_str == "bilstm":
+            args.model = BiLSTM_TextClassification(input_size=vocab_size, hidden_size=emb_dim, 
+                                                   output_size=args.num_classes, num_layers=1, 
+                                                   embedding_dropout=0, lstm_dropout=0, attention_dropout=0, 
+                                                   embedding_length=emb_dim).to(args.device)
+
+        elif model_str == "fastText":
+            args.model = fastText(hidden_dim=emb_dim, vocab_size=vocab_size, num_classes=args.num_classes).to(args.device)
+
+        elif model_str == "TextCNN":
+            args.model = TextCNN(hidden_dim=emb_dim, max_len=max_len, vocab_size=vocab_size, 
+                                 num_classes=args.num_classes).to(args.device)
+
+        elif model_str == "Transformer":
+            args.model = TransformerModel(ntoken=vocab_size, d_model=emb_dim, nhead=8, nlayers=2, 
+                                          num_classes=args.num_classes, max_len=max_len).to(args.device)
+        
+        elif model_str == "AmazonMLP":
+            args.model = AmazonMLP().to(args.device)
+
+        elif model_str == "harcnn":
+            if args.dataset == 'har':
+                args.model = HARCNN(9, dim_hidden=1664, num_classes=args.num_classes, conv_kernel_size=(1, 9), 
+                                    pool_kernel_size=(1, 2)).to(args.device)
+            elif args.dataset == 'pamap':
+                args.model = HARCNN(9, dim_hidden=3712, num_classes=args.num_classes, conv_kernel_size=(1, 9), 
+                                    pool_kernel_size=(1, 2)).to(args.device)
+
+        else:
+            raise NotImplementedError
+
+        print(args.model)
+
+        # select algorithm
+        if args.algorithm == "FedAvg":
+            args.head = copy.deepcopy(args.model.fc)
+            args.model.fc = nn.Identity()
+            args.model = BaseHeadSplit(args.model, args.head)
+            server = FedAvg(args, i)
+
+        elif args.algorithm == "Local":
+            server = Local(args, i)
+
+        elif args.algorithm == "FedMTL":
+            server = FedMTL(args, i)
+
+        elif args.algorithm == "PerAvg":
+            server = PerAvg(args, i)
+
+        elif args.algorithm == "pFedMe":
+            server = pFedMe(args, i)
+
+        elif args.algorithm == "FedProx":
+            server = FedProx(args, i)
+
+        elif args.algorithm == "FedFomo":
+            server = FedFomo(args, i)
+
+        elif args.algorithm == "FedAMP":
+            server = FedAMP(args, i)
+
+        elif args.algorithm == "APFL":
+            server = APFL(args, i)
+
+        elif args.algorithm == "FedPer":
+            args.head = copy.deepcopy(args.model.fc)
+            args.model.fc = nn.Identity()
+            args.model = BaseHeadSplit(args.model, args.head)
+            server = FedPer(args, i)
+
+        elif args.algorithm == "Ditto":
+            server = Ditto(args, i)
+
+        elif args.algorithm == "FedRep":
+            args.head = copy.deepcopy(args.model.fc)
+            args.model.fc = nn.Identity()
+            args.model = BaseHeadSplit(args.model, args.head)
+            server = FedRep(args, i)
+
+        elif args.algorithm == "FedPHP":
+            args.head = copy.deepcopy(args.model.fc)
+            args.model.fc = nn.Identity()
+            args.model = BaseHeadSplit(args.model, args.head)
+            server = FedPHP(args, i)
+
+        elif args.algorithm == "FedBN":
+            server = FedBN(args, i)
+
+        elif args.algorithm == "FedROD":
+            args.head = copy.deepcopy(args.model.fc)
+            args.model.fc = nn.Identity()
+            args.model = BaseHeadSplit(args.model, args.head)
+            server = FedROD(args, i)
+
+        elif args.algorithm == "FedProto":
+            args.head = copy.deepcopy(args.model.fc)
+            args.model.fc = nn.Identity()
+            args.model = BaseHeadSplit(args.model, args.head)
+            server = FedProto(args, i)
+
+        elif args.algorithm == "FedDyn":
+            server = FedDyn(args, i)
+
+        elif args.algorithm == "MOON":
+            args.head = copy.deepcopy(args.model.fc)
+            args.model.fc = nn.Identity()
+            args.model = BaseHeadSplit(args.model, args.head)
+            server = MOON(args, i)
+
+        elif args.algorithm == "FedBABU":
+            args.head = copy.deepcopy(args.model.fc)
+            args.model.fc = nn.Identity()
+            args.model = BaseHeadSplit(args.model, args.head)
+            server = FedBABU(args, i)
+
+        elif args.algorithm == "APPLE":
+            server = APPLE(args, i)
+
+        elif args.algorithm == "FedGen":
+            args.head = copy.deepcopy(args.model.fc)
+            args.model.fc = nn.Identity()
+            args.model = BaseHeadSplit(args.model, args.head)
+            server = FedGen(args, i)
+
+        elif args.algorithm == "SCAFFOLD":
+            server = SCAFFOLD(args, i)
+
+        elif args.algorithm == "FedDistill":
+            server = FedDistill(args, i)
+
+        elif args.algorithm == "FedALA":
+            server = FedALA(args, i)
+
+        elif args.algorithm == "FedPAC":
+            args.head = copy.deepcopy(args.model.fc)
+            args.model.fc = nn.Identity()
+            args.model = BaseHeadSplit(args.model, args.head)
+            server = FedPAC(args, i)
+
+        elif args.algorithm == "LG-FedAvg":
+            args.head = copy.deepcopy(args.model.fc)
+            args.model.fc = nn.Identity()
+            args.model = BaseHeadSplit(args.model, args.head)
+            server = LG_FedAvg(args, i)
+
+        elif args.algorithm == "FedGC":
+            args.head = copy.deepcopy(args.model.fc)
+            args.model.fc = nn.Identity()
+            args.model = BaseHeadSplit(args.model, args.head)
+            server = FedGC(args, i)
+
+        elif args.algorithm == "FML":
+            server = FML(args, i)
+
+        elif args.algorithm == "FedKD":
+            args.head = copy.deepcopy(args.model.fc)
+            args.model.fc = nn.Identity()
+            args.model = BaseHeadSplit(args.model, args.head)
+            server = FedKD(args, i)
+
+        elif args.algorithm == "FedPCL":
+            args.model.fc = nn.Identity()
+            server = FedPCL(args, i)
+
+        elif args.algorithm == "FedCP":
+            args.head = copy.deepcopy(args.model.fc)
+            args.model.fc = nn.Identity()
+            args.model = BaseHeadSplit(args.model, args.head)
+            server = FedCP(args, i)
+
+        elif args.algorithm == "GPFL":
+            args.head = copy.deepcopy(args.model.fc)
+            args.model.fc = nn.Identity()
+            args.model = BaseHeadSplit(args.model, args.head)
+            server = GPFL(args, i)
+
+        elif args.algorithm == "FedNTD":
+            server = FedNTD(args, i)
+
+        elif args.algorithm == "FedGH":
+            args.head = copy.deepcopy(args.model.fc)
+            args.model.fc = nn.Identity()
+            args.model = BaseHeadSplit(args.model, args.head)
+            server = FedGH(args, i)
+
+        elif args.algorithm == "FedAvgDBE":
+            args.head = copy.deepcopy(args.model.fc)
+            args.model.fc = nn.Identity()
+            args.model = BaseHeadSplit(args.model, args.head)
+            server = FedAvgDBE(args, i)
+            
+        else:
+            raise NotImplementedError
+
+        server.train()
+
+        time_list.append(time.time()-start)
+
+    print(f"\nAverage time cost: {round(np.average(time_list), 2)}s.")
+    
+
+    # Global average
+    average_data(dataset=args.dataset, algorithm=args.algorithm, goal=args.goal, times=args.times)
+
+    print("All done!")
+
+    reporter.report()
+
+
+if __name__ == "__main__":
+    total_start = time.time()
+
+    parser = argparse.ArgumentParser()
+    # general
+    parser.add_argument('-go', "--goal", type=str, default="test", 
+                        help="The goal for this experiment")
+    parser.add_argument('-dev', "--device", type=str, default="cuda",
+                        choices=["cpu", "cuda"])
+    parser.add_argument('-did', "--device_id", type=str, default="0")
+    parser.add_argument('-data', "--dataset", type=str, default="Cifar10")
+    parser.add_argument('-nb', "--num_classes", type=int, default=10)
+    parser.add_argument('-m', "--model", type=str, default="cnn")
+    parser.add_argument('-lbs', "--batch_size", type=int, default=10)
+    parser.add_argument('-lr', "--local_learning_rate", type=float, default=0.005,
+                        help="Local learning rate")
+    parser.add_argument('-ld', "--learning_rate_decay", type=bool, default=False)
+    parser.add_argument('-ldg', "--learning_rate_decay_gamma", type=float, default=0.99)
+    parser.add_argument('-gr', "--global_rounds", type=int, default=20)
+    parser.add_argument('-ls', "--local_epochs", type=int, default=1, 
+                        help="Multiple update steps in one local epoch.")
+    parser.add_argument('-algo', "--algorithm", type=str, default="FedAvg")
+    parser.add_argument('-jr', "--join_ratio", type=float, default=1.0,
+                        help="Ratio of clients per round")
+    parser.add_argument('-rjr', "--random_join_ratio", type=bool, default=False,
+                        help="Random ratio of clients per round")
+    parser.add_argument('-nc', "--num_clients", type=int, default=20,
+                        help="Total number of clients")
+    parser.add_argument('-pv', "--prev", type=int, default=0,
+                        help="Previous Running times")
+    parser.add_argument('-t', "--times", type=int, default=1,
+                        help="Running times")
+    parser.add_argument('-eg', "--eval_gap", type=int, default=1,
+                        help="Rounds gap for evaluation")
+    parser.add_argument('-dp', "--privacy", type=bool, default=False,
+                        help="differential privacy")
+    parser.add_argument('-dps', "--dp_sigma", type=float, default=0.0)
+    parser.add_argument('-sfn', "--save_folder_name", type=str, default='items')
+    parser.add_argument('-ab', "--auto_break", type=bool, default=False)
+    parser.add_argument('-dlg', "--dlg_eval", type=bool, default=False)
+    parser.add_argument('-dlgg', "--dlg_gap", type=int, default=100)
+    parser.add_argument('-bnpc', "--batch_num_per_client", type=int, default=2)
+    parser.add_argument('-nnc', "--num_new_clients", type=int, default=0)
+    parser.add_argument('-ften', "--fine_tuning_epoch_new", type=int, default=0)
+    # practical
+    parser.add_argument('-cdr', "--client_drop_rate", type=float, default=0.0,
+                        help="Rate for clients that train but drop out")
+    parser.add_argument('-tsr', "--train_slow_rate", type=float, default=0.0,
+                        help="The rate for slow clients when training locally")
+    parser.add_argument('-ssr', "--send_slow_rate", type=float, default=0.0,
+                        help="The rate for slow clients when sending global model")
+    parser.add_argument('-ts', "--time_select", type=bool, default=False,
+                        help="Whether to group and select clients at each round according to time cost")
+    parser.add_argument('-tth', "--time_threthold", type=float, default=10000,
+                        help="The threthold for droping slow clients")
+    # pFedMe / PerAvg / FedProx / FedAMP / FedPHP / GPFL
+    parser.add_argument('-bt', "--beta", type=float, default=0.0)
+    parser.add_argument('-lam', "--lamda", type=float, default=1.0,
+                        help="Regularization weight")
+    parser.add_argument('-mu', "--mu", type=float, default=0.0)
+    parser.add_argument('-K', "--K", type=int, default=5,
+                        help="Number of personalized training steps for pFedMe")
+    parser.add_argument('-lrp', "--p_learning_rate", type=float, default=0.01,
+                        help="personalized learning rate to caculate theta aproximately using K steps")
+    # FedFomo
+    parser.add_argument('-M', "--M", type=int, default=5,
+                        help="Server only sends M client models to one client at each round")
+    # FedMTL
+    parser.add_argument('-itk', "--itk", type=int, default=4000,
+                        help="The iterations for solving quadratic subproblems")
+    # FedAMP
+    parser.add_argument('-alk', "--alphaK", type=float, default=1.0, 
+                        help="lambda/sqrt(GLOABL-ITRATION) according to the paper")
+    parser.add_argument('-sg', "--sigma", type=float, default=1.0)
+    # APFL
+    parser.add_argument('-al', "--alpha", type=float, default=1.0)
+    # Ditto / FedRep
+    parser.add_argument('-pls', "--plocal_epochs", type=int, default=1)
+    # MOON
+    parser.add_argument('-tau', "--tau", type=float, default=1.0)
+    # FedBABU
+    parser.add_argument('-fte', "--fine_tuning_epochs", type=int, default=10)
+    # APPLE
+    parser.add_argument('-dlr', "--dr_learning_rate", type=float, default=0.0)
+    parser.add_argument('-L', "--L", type=float, default=1.0)
+    # FedGen
+    parser.add_argument('-nd', "--noise_dim", type=int, default=512)
+    parser.add_argument('-glr', "--generator_learning_rate", type=float, default=0.005)
+    parser.add_argument('-hd', "--hidden_dim", type=int, default=512)
+    parser.add_argument('-se', "--server_epochs", type=int, default=1000)
+    parser.add_argument('-lf', "--localize_feature_extractor", type=bool, default=False)
+    # SCAFFOLD / FedGH
+    parser.add_argument('-slr', "--server_learning_rate", type=float, default=1.0)
+    # FedALA
+    parser.add_argument('-et', "--eta", type=float, default=1.0)
+    parser.add_argument('-s', "--rand_percent", type=int, default=80)
+    parser.add_argument('-p', "--layer_idx", type=int, default=2,
+                        help="More fine-graind than its original paper.")
+    # FedKD
+    parser.add_argument('-mlr', "--mentee_learning_rate", type=float, default=0.005)
+    parser.add_argument('-Ts', "--T_start", type=float, default=0.95)
+    parser.add_argument('-Te', "--T_end", type=float, default=0.98)
+    # FedAvgDBE
+    parser.add_argument('-mo', "--momentum", type=float, default=0.1)
+    parser.add_argument('-klw', "--kl_weight", type=float, default=0.0)
+
+
+    args = parser.parse_args()
+
+    os.environ["CUDA_VISIBLE_DEVICES"] = args.device_id
+
+    if args.device == "cuda" and not torch.cuda.is_available():
+        print("\ncuda is not avaiable.\n")
+        args.device = "cpu"
+
+    print("=" * 50)
+
+    print("Algorithm: {}".format(args.algorithm))
+    print("Local batch size: {}".format(args.batch_size))
+    print("Local epochs: {}".format(args.local_epochs))
+    print("Local learing rate: {}".format(args.local_learning_rate))
+    print("Local learing rate decay: {}".format(args.learning_rate_decay))
+    if args.learning_rate_decay:
+        print("Local learing rate decay gamma: {}".format(args.learning_rate_decay_gamma))
+    print("Total number of clients: {}".format(args.num_clients))
+    print("Clients join in each round: {}".format(args.join_ratio))
+    print("Clients randomly join: {}".format(args.random_join_ratio))
+    print("Client drop rate: {}".format(args.client_drop_rate))
+    print("Client select regarding time: {}".format(args.time_select))
+    if args.time_select:
+        print("Time threthold: {}".format(args.time_threthold))
+    print("Running times: {}".format(args.times))
+    print("Dataset: {}".format(args.dataset))
+    print("Number of classes: {}".format(args.num_classes))
+    print("Backbone: {}".format(args.model))
+    print("Using device: {}".format(args.device))
+    print("Using DP: {}".format(args.privacy))
+    if args.privacy:
+        print("Sigma for DP: {}".format(args.dp_sigma))
+    print("Auto break: {}".format(args.auto_break))
+    if not args.auto_break:
+        print("Global rounds: {}".format(args.global_rounds))
+    if args.device == "cuda":
+        print("Cuda device id: {}".format(os.environ["CUDA_VISIBLE_DEVICES"]))
+    print("DLG attack: {}".format(args.dlg_eval))
+    if args.dlg_eval:
+        print("DLG attack round gap: {}".format(args.dlg_gap))
+    print("Total number of new clients: {}".format(args.num_new_clients))
+    print("Fine tuning epoches on new clients: {}".format(args.fine_tuning_epoch_new))
+    print("=" * 50)
+
+
+    # if args.dataset == "mnist" or args.dataset == "fmnist":
+    #     generate_mnist('../dataset/mnist/', args.num_clients, 10, args.niid)
+    # elif args.dataset == "Cifar10" or args.dataset == "Cifar100":
+    #     generate_cifar10('../dataset/Cifar10/', args.num_clients, 10, args.niid)
+    # else:
+    #     generate_synthetic('../dataset/synthetic/', args.num_clients, 10, args.niid)
+
+    # with torch.profiler.profile(
+    #     activities=[
+    #         torch.profiler.ProfilerActivity.CPU,
+    #         torch.profiler.ProfilerActivity.CUDA],
+    #     profile_memory=True, 
+    #     on_trace_ready=torch.profiler.tensorboard_trace_handler('./log')
+    #     ) as prof:
+    # with torch.autograd.profiler.profile(profile_memory=True) as prof:
+    run(args)
+
+    
+    # print(prof.key_averages().table(sort_by="cpu_time_total", row_limit=20))
+    # print(f"\nTotal time cost: {round(time.time()-total_start, 2)}s.")
+
+
+
+================================================================================
+ARQUIVO: system\utils\ALA.py
+================================================================================
+
+# PFLlib: Personalized Federated Learning Algorithm Library
+# Copyright (C) 2021  Jianqing Zhang
+
+import numpy as np
+import torch
+import torch.nn as nn
+import copy
+import random
+from torch.utils.data import DataLoader
+from typing import List, Tuple
+
+class ALA:
+    def __init__(self,
+                cid: int,
+                loss: nn.Module,
+                train_data: List[Tuple], 
+                batch_size: int, 
+                rand_percent: int, 
+                layer_idx: int = 0,
+                eta: float = 1.0,
+                device: str = 'cpu', 
+                threshold: float = 0.1,
+                num_pre_loss: int = 10,
+                privacy: bool = False,      # NOVO: Flag de privacidade
+                dp_sigma: float = 0.0) -> None: # NOVO: Nível de ruído
+        """
+        Initialize ALA module
+        """
+        self.cid = cid
+        self.loss = loss
+        self.train_data = train_data
+        self.batch_size = batch_size
+        self.rand_percent = rand_percent
+        self.layer_idx = layer_idx
+        self.eta = eta
+        self.threshold = threshold
+        self.num_pre_loss = num_pre_loss
+        self.device = device
+        
+        self.privacy = privacy
+        self.dp_sigma = dp_sigma
+        self.client_accountant = None
+
+        self.weights = None # Learnable local aggregation weights.
+        self.start_phase = True
+
+
+    def adaptive_local_aggregation(self, 
+                            global_model: nn.Module,
+                            local_model: nn.Module,
+                            client_accountant=None) -> None: # NOVO: Recebe o histórico de privacidade
+        """
+        Generates the Dataloader for the randomly sampled local training data and 
+        preserves the lower layers of the update. 
+        """
+
+        # randomly sample partial local training data
+        rand_ratio = self.rand_percent / 100
+        rand_num = int(rand_ratio*len(self.train_data))
+        rand_idx = random.randint(0, len(self.train_data)-rand_num)
+        rand_loader = DataLoader(self.train_data[rand_idx:rand_idx+rand_num], self.batch_size, drop_last=False)
+
+        # obtain the references of the parameters
+        params_g = list(global_model.parameters())
+        params = list(local_model.parameters())
+
+        # deactivate ALA at the 1st communication iteration
+        if torch.sum(params_g[0] - params[0]) == 0:
+            return
+
+        # preserve all the updates in the lower layers
+        for param, param_g in zip(params[:-self.layer_idx], params_g[:-self.layer_idx]):
+            param.data = param_g.data.clone()
+
+        # temp local model only for weight learning
+        model_t = copy.deepcopy(local_model)
+        params_t = list(model_t.parameters())
+
+        # only consider higher layers
+        params_p = params[-self.layer_idx:]
+        params_gp = params_g[-self.layer_idx:]
+        params_tp = params_t[-self.layer_idx:]
+
+        # frozen the lower layers to reduce computational cost in Pytorch
+        for param in params_t[:-self.layer_idx]:
+            param.requires_grad = False
+
+        # used to obtain the gradient of higher layers
+        # no need to use optimizer.step(), so lr=0
+        optimizer = torch.optim.SGD(params_tp, lr=0)
+
+        # --- INÍCIO DA INTEGRAÇÃO COM PRIVACIDADE DIFERENCIAL ---
+        if self.privacy:
+            from opacus import PrivacyEngine
+            privacy_engine = PrivacyEngine(accountant="rdp")
+            if client_accountant is not None:
+                privacy_engine.accountant = client_accountant
+            
+            model_t.train() # Opacus requer mode de treino
+            
+            model_t, optimizer, rand_loader = privacy_engine.make_private(
+                module=model_t,
+                optimizer=optimizer,
+                data_loader=rand_loader,
+                noise_multiplier=self.dp_sigma,
+                max_grad_norm=1.0
+            )
+            self.client_accountant = privacy_engine.accountant
+            
+            # Atualizar as referências dos parâmetros após o Opacus embrulhar o modelo
+            params_t = list(model_t.parameters())
+            params_tp = params_t[-self.layer_idx:]
+        # --- FIM DA INTEGRAÇÃO DP ---
+
+        # initialize the weight to all ones in the beginning
+        if self.weights == None:
+            self.weights = [torch.ones_like(param.data).to(self.device) for param in params_p]
+
+        # initialize the higher layers in the temp local model
+        for param_t, param, param_g, weight in zip(params_tp, params_p, params_gp, self.weights):
+            param_t.data = param + (param_g - param) * weight
+
+        # weight learning
+        losses = []  # record losses
+        cnt = 0  # weight training iteration counter
+        while True:
+            for x, y in rand_loader:
+                if type(x) == type([]):
+                    x[0] = x[0].to(self.device)
+                else:
+                    x = x.to(self.device)
+                y = y.to(self.device)
+                optimizer.zero_grad()
+                output = model_t(x)
+                loss_value = self.loss(output, y) 
+                loss_value.backward()
+
+                # Se DP estiver ativo, o Opacus vai cortar e adicionar ruído aos gradientes aqui
+                if self.privacy:
+                    optimizer.step()
+
+                # update weight in this batch (agora usa param_t.grad ruidoso se DP=True)
+                for param_t, param, param_g, weight in zip(params_tp, params_p, params_gp, self.weights):
+                    weight.data = torch.clamp(
+                        weight - self.eta * (param_t.grad * (param_g - param)), 0, 1)
+
+                # update temp local model in this batch
+                for param_t, param, param_g, weight in zip(params_tp, params_p, params_gp, self.weights):
+                    param_t.data = param + (param_g - param) * weight
+
+            losses.append(loss_value.item())
+            cnt += 1
+
+            # only train one epoch in the subsequent iterations
+            if not self.start_phase:
+                break
+
+            # train the weight until convergence
+            if len(losses) > self.num_pre_loss and np.std(losses[-self.num_pre_loss:]) < self.threshold:
+                print('Client:', self.cid, '\tStd:', np.std(losses[-self.num_pre_loss:]),
+                    '\tALA epochs:', cnt)
+                break
+
+        self.start_phase = False
+
+        # obtain initialized local model
+        for param, param_t in zip(params_p, params_tp):
+            param.data = param_t.data.clone()
+
+
+
+================================================================================
+ARQUIVO: system\utils\data_utils.py
+================================================================================
+
+# PFLlib: Personalized Federated Learning Algorithm Library
+# Copyright (C) 2021  Jianqing Zhang
+
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+
+# You should have received a copy of the GNU General Public License along
+# with this program; if not, write to the Free Software Foundation, Inc.,
+# 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+
+import numpy as np
+import os
+import torch
+
+
+def read_data(dataset, idx, is_train=True):
+    if is_train:
+        train_data_dir = os.path.join('../dataset', dataset, 'train/')
+
+        train_file = train_data_dir + str(idx) + '.npz'
+        with open(train_file, 'rb') as f:
+            train_data = np.load(f, allow_pickle=True)['data'].tolist()
+
+        return train_data
+
+    else:
+        test_data_dir = os.path.join('../dataset', dataset, 'test/')
+
+        test_file = test_data_dir + str(idx) + '.npz'
+        with open(test_file, 'rb') as f:
+            test_data = np.load(f, allow_pickle=True)['data'].tolist()
+
+        return test_data
+
+
+def read_client_data(dataset, idx, is_train=True):
+    if "News" in dataset:
+        return read_client_data_text(dataset, idx, is_train)
+    elif "Shakespeare" in dataset:
+        return read_client_data_Shakespeare(dataset, idx)
+
+    if is_train:
+        train_data = read_data(dataset, idx, is_train)
+        X_train = torch.Tensor(train_data['x']).type(torch.float32)
+        y_train = torch.Tensor(train_data['y']).type(torch.int64)
+
+        train_data = [(x, y) for x, y in zip(X_train, y_train)]
+        return train_data
+    else:
+        test_data = read_data(dataset, idx, is_train)
+        X_test = torch.Tensor(test_data['x']).type(torch.float32)
+        y_test = torch.Tensor(test_data['y']).type(torch.int64)
+        test_data = [(x, y) for x, y in zip(X_test, y_test)]
+        return test_data
+
+
+def read_client_data_text(dataset, idx, is_train=True):
+    if is_train:
+        train_data = read_data(dataset, idx, is_train)
+        X_train, X_train_lens = list(zip(*train_data['x']))
+        y_train = train_data['y']
+
+        X_train = torch.Tensor(X_train).type(torch.int64)
+        X_train_lens = torch.Tensor(X_train_lens).type(torch.int64)
+        y_train = torch.Tensor(train_data['y']).type(torch.int64)
+
+        train_data = [((x, lens), y) for x, lens, y in zip(X_train, X_train_lens, y_train)]
+        return train_data
+    else:
+        test_data = read_data(dataset, idx, is_train)
+        X_test, X_test_lens = list(zip(*test_data['x']))
+        y_test = test_data['y']
+
+        X_test = torch.Tensor(X_test).type(torch.int64)
+        X_test_lens = torch.Tensor(X_test_lens).type(torch.int64)
+        y_test = torch.Tensor(test_data['y']).type(torch.int64)
+
+        test_data = [((x, lens), y) for x, lens, y in zip(X_test, X_test_lens, y_test)]
+        return test_data
+
+
+def read_client_data_Shakespeare(dataset, idx, is_train=True):
+    if is_train:
+        train_data = read_data(dataset, idx, is_train)
+        X_train = torch.Tensor(train_data['x']).type(torch.int64)
+        y_train = torch.Tensor(train_data['y']).type(torch.int64)
+
+        train_data = [(x, y) for x, y in zip(X_train, y_train)]
+        return train_data
+    else:
+        test_data = read_data(dataset, idx, is_train)
+        X_test = torch.Tensor(test_data['x']).type(torch.int64)
+        y_test = torch.Tensor(test_data['y']).type(torch.int64)
+        test_data = [(x, y) for x, y in zip(X_test, y_test)]
+        return test_data
+
+
+
+
+================================================================================
+ARQUIVO: system\utils\dlg.py
+================================================================================
+
+# PFLlib: Personalized Federated Learning Algorithm Library
+# Copyright (C) 2021  Jianqing Zhang
+
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+
+# You should have received a copy of the GNU General Public License along
+# with this program; if not, write to the Free Software Foundation, Inc.,
+# 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+
+# -*- coding: utf-8 -*-
+import matplotlib.pyplot as plt
+import torch
+import torch.nn.functional as F
+import numpy as np
+import math
+
+
+# https://github.com/jackfrued/Python-1/blob/master/analysis/compression_analysis/psnr.py
+def psnr(original, contrast):
+    mse = np.mean((original - contrast) ** 2) / 3
+    if mse == 0:
+        return 100
+    PIXEL_MAX = 1.0
+    PSNR = 20 * math.log10(PIXEL_MAX / math.sqrt(mse))
+    return PSNR
+
+
+def DLG(net, origin_grad, target_inputs):
+    criterion = torch.nn.MSELoss()
+    cnt = 0
+    psnr_val = 0
+    for idx, (gt_data, gt_out) in enumerate(target_inputs):
+        # generate dummy data and label
+        dummy_data = torch.randn_like(gt_data, requires_grad=True)
+        dummy_out = torch.randn_like(gt_out, requires_grad=True)
+
+        optimizer = torch.optim.LBFGS([dummy_data, dummy_out])
+
+        history = [gt_data.data.cpu().numpy(), F.sigmoid(dummy_data).data.cpu().numpy()]
+        for iters in range(100):
+            def closure():
+                optimizer.zero_grad()
+
+                dummy_pred = net(F.sigmoid(dummy_data))
+                dummy_loss = criterion(dummy_pred, dummy_out)
+                dummy_grad = torch.autograd.grad(dummy_loss, net.parameters(), create_graph=True)
+                
+                grad_diff = 0
+                for gx, gy in zip(dummy_grad, origin_grad): 
+                    grad_diff += ((gx - gy) ** 2).sum()
+                grad_diff.backward()
+                
+                return grad_diff
+            
+            optimizer.step(closure)
+
+        # plt.figure(figsize=(3*len(history), 4))
+        # for i in range(len(history)):
+        #     plt.subplot(1, len(history), i + 1)
+        #     plt.imshow(history[i])
+        #     plt.title("iter=%d" % (i * 10))
+        #     plt.axis('off')
+
+        # plt.savefig(f'dlg_{algo}_{cid}_{idx}' + '.pdf', bbox_inches="tight")
+
+        history.append(F.sigmoid(dummy_data).data.cpu().numpy())
+        
+        p = psnr(history[0], history[2])
+        if not math.isnan(p):
+            psnr_val += p
+            cnt += 1
+
+    if cnt > 0:
+        return psnr_val / cnt
+    else:
+        return None
+
+
+================================================================================
+ARQUIVO: system\utils\mem_utils.py
+================================================================================
+
+# PFLlib: Personalized Federated Learning Algorithm Library
+# Copyright (C) 2021  Jianqing Zhang
+
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+
+# You should have received a copy of the GNU General Public License along
+# with this program; if not, write to the Free Software Foundation, Inc.,
+# 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+
+import math
+import gc
+from collections import defaultdict
+from typing import Optional, Tuple, List
+
+import torch
+  
+from math import isnan
+from calmsize import size as calmsize
+
+def readable_size(num_bytes: int) -> str:
+    return '' if isnan(num_bytes) else '{:.2f}'.format(calmsize(num_bytes))
+
+LEN = 79
+
+# some pytorch low-level memory management constant
+# the minimal allocate memory size (Byte)
+PYTORCH_MIN_ALLOCATE = 2 ** 9
+# the minimal cache memory size (Byte)
+PYTORCH_MIN_CACHE = 2 ** 20
+
+class MemReporter():
+    """A memory reporter that collects tensors and memory usages
+
+    Parameters:
+        - model: an extra nn.Module can be passed to infer the name
+        of Tensors
+
+    """
+    def __init__(self, model: Optional[torch.nn.Module] = None):
+        self.tensor_name = {}
+        self.device_mapping = defaultdict(list)
+        self.device_tensor_stat = {}
+        # to numbering the unknown tensors
+        self.name_idx = 0
+
+        tensor_names = defaultdict(list)
+        if model is not None:
+            assert isinstance(model, torch.nn.Module)
+            # for model with tying weight, multiple parameters may share
+            # the same underlying tensor
+            for name, param in model.named_parameters():
+                tensor_names[param].append(name)
+
+        for param, name in tensor_names.items():
+            self.tensor_name[id(param)] = '+'.join(name)
+
+    def _get_tensor_name(self, tensor: torch.Tensor) -> str:
+        tensor_id = id(tensor)
+        if tensor_id in self.tensor_name:
+            name = self.tensor_name[tensor_id]
+        # use numbering if no name can be inferred
+        else:
+            name = type(tensor).__name__ + str(self.name_idx)
+            self.tensor_name[tensor_id] = name
+            self.name_idx += 1
+        return name
+
+    def collect_tensor(self):
+        """Collect all tensor objects tracked by python
+
+        NOTICE:
+            - the buffers for backward which is implemented in C++ are
+            not tracked by python's reference counting.
+            - the gradients(.grad) of Parameters is not collected, and
+            I don't know why.
+        """
+        #FIXME: make the grad tensor collected by gc
+        objects = gc.get_objects()
+        tensors = [obj for obj in objects if isinstance(obj, torch.Tensor)]
+        for t in tensors:
+            self.device_mapping[t.device].append(t)
+
+    def get_stats(self):
+        """Get the memory stat of tensors and then release them
+
+        As a memory profiler, we cannot hold the reference to any tensors, which
+        causes possibly inaccurate memory usage stats, so we delete the tensors after
+        getting required stats"""
+        visited_data = {}
+        self.device_tensor_stat.clear()
+
+        def get_tensor_stat(tensor: torch.Tensor) -> List[Tuple[str, int, int, int]]:
+            """Get the stat of a single tensor
+
+            Returns:
+                - stat: a tuple containing (tensor_name, tensor_size,
+            tensor_numel, tensor_memory)
+            """
+            assert isinstance(tensor, torch.Tensor)
+
+            name = self._get_tensor_name(tensor)
+            if tensor.is_sparse:
+                indices_stat = get_tensor_stat(tensor._indices())
+                values_stat = get_tensor_stat(tensor._values())
+                return indices_stat + values_stat
+
+            numel = tensor.numel()
+            element_size = tensor.element_size()
+            fact_numel = tensor.storage().size()
+            fact_memory_size = fact_numel * element_size
+            # since pytorch allocate at least 512 Bytes for any tensor, round
+            # up to a multiple of 512
+            memory_size = math.ceil(fact_memory_size / PYTORCH_MIN_ALLOCATE) \
+                    * PYTORCH_MIN_ALLOCATE
+
+            # tensor.storage should be the actual object related to memory
+            # allocation
+            data_ptr = tensor.storage().data_ptr()
+            if data_ptr in visited_data:
+                name = '{}(->{})'.format(
+                    name,
+                    visited_data[data_ptr],
+                )
+                # don't count the memory for reusing same underlying storage
+                memory_size = 0
+            else:
+                visited_data[data_ptr] = name
+
+            size = tuple(tensor.size())
+            # torch scalar has empty size
+            if not size:
+                size = (1,)
+
+            return [(name, size, numel, memory_size)]
+
+        for device, tensors in self.device_mapping.items():
+            tensor_stats = []
+            for tensor in tensors:
+
+                if tensor.numel() == 0:
+                    continue
+                stat = get_tensor_stat(tensor)  # (name, shape, numel, memory_size)
+                tensor_stats += stat
+                if isinstance(tensor, torch.nn.Parameter):
+                    if tensor.grad is not None:
+                        # manually specify the name of gradient tensor
+                        self.tensor_name[id(tensor.grad)] = '{}.grad'.format(
+                            self._get_tensor_name(tensor)
+                        )
+                        stat = get_tensor_stat(tensor.grad)
+                        tensor_stats += stat
+
+            self.device_tensor_stat[device] = tensor_stats
+
+        self.device_mapping.clear()
+
+    def print_stats(self, verbose: bool = False, target_device: Optional[torch.device] = None) -> None:
+        # header
+        # show_reuse = verbose
+        # template_format = '{:<40s}{:>20s}{:>10s}'
+        # print(template_format.format('Element type', 'Size', 'Used MEM') )
+        for device, tensor_stats in self.device_tensor_stat.items():
+            # By default, if the target_device is not specified,
+            # print tensors on all devices
+            if target_device is not None and device != target_device:
+                continue
+            # print('-' * LEN)
+            print('\nStorage on {}'.format(device))
+            total_mem = 0
+            total_numel = 0
+            for stat in tensor_stats:
+                name, size, numel, mem = stat
+                # if not show_reuse:
+                #     name = name.split('(')[0]
+                # print(template_format.format(
+                #     str(name),
+                #     str(size),
+                #     readable_size(mem),
+                # ))
+                total_mem += mem
+                total_numel += numel
+
+            print('-'*LEN)
+            print('Total Tensors: {} \tUsed Memory: {}'.format(
+                total_numel, readable_size(total_mem),
+            ))
+
+            if device != torch.device('cpu'):
+                with torch.cuda.device(device):
+                    memory_allocated = torch.cuda.memory_allocated()
+                print('The allocated memory on {}: {}'.format(
+                    device, readable_size(memory_allocated),
+                ))
+                if memory_allocated != total_mem:
+                    print('Memory differs due to the matrix alignment or'
+                          ' invisible gradient buffer tensors')
+            print('-'*LEN)
+
+    def report(self, verbose: bool = False, device: Optional[torch.device] = None) -> None:
+        """Interface for end-users to directly print the memory usage
+
+        args:
+            - verbose: flag to show tensor.storage reuse information
+            - device: `torch.device` object, specify the target device
+            to report detailed memory usage. It will print memory usage
+            on all devices if not specified. Usually we only want to
+            print the memory usage on CUDA devices.
+
+        """
+        self.collect_tensor()
+        self.get_stats()
+        self.print_stats(verbose, target_device=device)
+
+
+================================================================================
+ARQUIVO: system\utils\privacy.py
+================================================================================
+
+# PFLlib: Personalized Federated Learning Algorithm Library
+# Copyright (C) 2021  Jianqing Zhang
+
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+
+# You should have received a copy of the GNU General Public License along
+# with this program; if not, write to the Free Software Foundation, Inc.,
+# 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+
+from opacus import PrivacyEngine
+
+MAX_GRAD_NORM = 1.0
+DELTA = 1e-5
+
+def initialize_dp(model, optimizer, data_loader, dp_sigma, accountant=None):
+    # Alterado o accountant para 'rdp' para evitar o erro de falta de memória (ArrayMemoryError)
+    privacy_engine = PrivacyEngine(accountant="rdp")
+    
+    # Se já existir um histórico de privacidade de rodadas anteriores, injetamos ele
+    if accountant is not None:
+        privacy_engine.accountant = accountant
+    
+    model, optimizer, data_loader = privacy_engine.make_private(
+        module=model,
+        optimizer=optimizer,
+        data_loader=data_loader,
+        noise_multiplier = dp_sigma, 
+        max_grad_norm = MAX_GRAD_NORM,
+    )
+
+    return model, optimizer, data_loader, privacy_engine
+
+
+def get_dp_params(privacy_engine):
+    return privacy_engine.get_epsilon(delta=DELTA), DELTA
+
+
+
+
+================================================================================
+ARQUIVO: system\utils\result_utils.py
+================================================================================
+
+# PFLlib: Personalized Federated Learning Algorithm Library
+# Copyright (C) 2021  Jianqing Zhang
+
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+
+# You should have received a copy of the GNU General Public License along
+# with this program; if not, write to the Free Software Foundation, Inc.,
+# 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+
+import h5py
+import numpy as np
+import os
+
+
+def average_data(algorithm="", dataset="", goal="", times=10):
+    test_acc = get_all_results_for_one_algo(algorithm, dataset, goal, times)
+
+    max_accurancy = []
+    for i in range(times):
+        max_accurancy.append(test_acc[i].max())
+
+    print("std for best accurancy:", np.std(max_accurancy))
+    print("mean for best accurancy:", np.mean(max_accurancy))
+
+
+def get_all_results_for_one_algo(algorithm="", dataset="", goal="", times=10):
+    test_acc = []
+    algorithms_list = [algorithm] * times
+    for i in range(times):
+        file_name = dataset + "_" + algorithms_list[i] + "_" + goal + "_" + str(i)
+        test_acc.append(np.array(read_data_then_delete(file_name, delete=False)))
+
+    return test_acc
+
+
+def read_data_then_delete(file_name, delete=False):
+    file_path = "../results/" + file_name + ".h5"
+
+    with h5py.File(file_path, 'r') as hf:
+        rs_test_acc = np.array(hf.get('rs_test_acc'))
+
+    if delete:
+        os.remove(file_path)
+    print("Length: ", len(rs_test_acc))
+
+    return rs_test_acc
+
+
+================================================================================
+ARQUIVO: system\plot_results.py
+================================================================================
+
+import h5py
+import matplotlib.pyplot as plt
+import numpy as np
+import os
+
+def load_data(filename):
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    base_dir = os.path.dirname(script_dir)
+    filepath = os.path.join(base_dir, "results", f"{filename}.h5")
+    
+    if os.path.exists(filepath):
+        with h5py.File(filepath, 'r') as hf:
+            return np.array(hf.get('rs_test_acc'))
+    else:
+        print(f"Aviso: Arquivo não encontrado -> {filepath}")
+        return None
+
+def main():
+    # --- PARTE NOVA PARA DEBUG: Lista os arquivos reais na pasta ---
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    results_dir = os.path.join(os.path.dirname(script_dir), "results")
+    
+    print(f"\nProcurando na pasta: {results_dir}")
+    if os.path.exists(results_dir):
+        arquivos_reais = [f for f in os.listdir(results_dir) if f.endswith('.h5')]
+        if arquivos_reais:
+            print("Arquivos .h5 que REALMENTE existem nesta pasta:")
+            for arq in arquivos_reais:
+                print(f" -> {arq}")
+        else:
+            print("NENHUM arquivo .h5 foi encontrado na pasta results!")
+    else:
+        print("A pasta 'results' não existe!")
+    print("-" * 60)
+    # ---------------------------------------------------------------
+
+    dataset = "Cifar10"
+    times = "0" 
+    
+    # Define as cores para cada algoritmo no gráfico geral
+    algoritmos = {
+        "FedAvg": "tab:blue",
+        "SCAFFOLD": "tab:orange",
+        "FedALA": "tab:green"
+    }
+    
+    # Define os estilos de linha e marcadores para cada nível de DP
+    estilos_dp = {
+        "Sem DP": {"suffix": "sem_dp", "fmt": "-o"},
+        "DP $\sigma=0.1$": {"suffix": "com_dp_0.1", "fmt": "--s"},
+        "DP $\sigma=0.5$": {"suffix": "com_dp_0.5", "fmt": "-.^"},
+        "DP $\sigma=1.0$": {"suffix": "com_dp_1.0", "fmt": ":D"},
+    }
+
+    # =====================================================================
+    # 1. GERAR O GRÁFICO GERAL (Todos juntos)
+    # =====================================================================
+    plt.figure(figsize=(14, 8))
+    dados_encontrados = False
+    
+    for algo, cor in algoritmos.items():
+        for label_dp, config in estilos_dp.items():
+            filename = f"{dataset}_{algo}_{config['suffix']}_{times}"
+            data = load_data(filename)
+            
+            if data is not None:
+                dados_encontrados = True
+                nome_linha = f"{algo} ({label_dp})"
+                plt.plot(data, config['fmt'], color=cor, label=nome_linha, markersize=5, linewidth=1.5)
+
+    if not dados_encontrados:
+        print("\nNenhum dado foi encontrado com os nomes esperados.")
+        return
+
+    plt.title('Comparação Geral: FedAvg, SCAFFOLD e FedALA (Com e Sem DP)', fontsize=16)
+    plt.xlabel('Global Communication Round', fontsize=14)
+    plt.ylabel('Test Accuracy', fontsize=14)
+    plt.legend(bbox_to_anchor=(1.02, 1), loc="upper left", frameon=True, edgecolor='black', fontsize=11)
+    plt.grid(True, linestyle='--', alpha=0.5)
+    plt.tight_layout()
+    
+    output_img_geral = 'grafico_todos_juntos.png'
+    plt.savefig(output_img_geral, dpi=300, bbox_inches='tight')
+    print(f"\n✅ Gráfico unificado gerado com sucesso: {output_img_geral}")
+    plt.close() # Fecha a figura para não misturar com as próximas
+
+    # =====================================================================
+    # 2. GERAR OS GRÁFICOS SEPARADOS POR ALGORITMO
+    # =====================================================================
+    # Cores distintas para os níveis de DP nos gráficos individuais
+    cores_dp = ["tab:blue", "tab:orange", "tab:green", "tab:red"]
+
+    for algo in algoritmos.keys():
+        plt.figure(figsize=(10, 6))
+        dados_encontrados_algo = False
+        
+        for (label_dp, config), cor_dp in zip(estilos_dp.items(), cores_dp):
+            filename = f"{dataset}_{algo}_{config['suffix']}_{times}"
+            data = load_data(filename)
+            
+            if data is not None:
+                dados_encontrados_algo = True
+                plt.plot(data, config['fmt'], color=cor_dp, label=f"{algo} ({label_dp})", markersize=6, linewidth=2)
+        
+        if dados_encontrados_algo:
+            plt.title(f'Desempenho: {algo} (Com e Sem DP)', fontsize=16)
+            plt.xlabel('Global Communication Round', fontsize=14)
+            plt.ylabel('Test Accuracy', fontsize=14)
+            
+            # Legenda dentro do gráfico, já que são poucas linhas (4 linhas)
+            plt.legend(loc="best", frameon=True, edgecolor='black', fontsize=11)
+            
+            plt.grid(True, linestyle='--', alpha=0.5)
+            plt.tight_layout()
+            
+            output_img_individual = f'grafico_{algo}.png'
+            plt.savefig(output_img_individual, dpi=300, bbox_inches='tight')
+            print(f"✅ Gráfico individual gerado com sucesso: {output_img_individual}")
+        
+        plt.close() # Fecha a figura atual para iniciar a do próximo algoritmo
+
+if __name__ == "__main__":
+    main()
+
+
+
+================================================================================
+ARQUIVO: system\flcore\clients\clientala.py
+================================================================================
+
+# PFLlib: Personalized Federated Learning Algorithm Library
+# Copyright (C) 2021  Jianqing Zhang
+
+import copy
+import torch
+import numpy as np
+import time
+from flcore.clients.clientbase import Client
+from utils.data_utils import read_client_data
+from utils.ALA import ALA
+from utils.privacy import *
+
+
+class clientALA(Client):
+    def __init__(self, args, id, train_samples, test_samples, **kwargs):
+        super().__init__(args, id, train_samples, test_samples, **kwargs)
+
+        self.eta = args.eta
+        self.rand_percent = args.rand_percent
+        self.layer_idx = args.layer_idx
+        self.client_accountant = None
+
+        train_data = read_client_data(self.dataset, self.id, is_train=True)
+        
+        # NOVO: Passar parâmetros de privacidade para o ALA
+        self.ALA = ALA(self.id, self.loss, train_data, self.batch_size, 
+                    self.rand_percent, self.layer_idx, self.eta, self.device,
+                    privacy=self.privacy, dp_sigma=self.dp_sigma)
+
+    def train(self):
+        trainloader = self.load_train_data()
+        self.model.train()
+        
+        # differential privacy
+        if self.privacy:
+            model_origin = copy.deepcopy(self.model)
+            # O client_accountant aqui já contém o custo gasto pela fase ALA
+            self.model, self.optimizer, trainloader, privacy_engine = \
+                initialize_dp(self.model, self.optimizer, trainloader, self.dp_sigma, self.client_accountant)
+
+        start_time = time.time()
+
+        max_local_epochs = self.local_epochs
+        if self.train_slow:
+            max_local_epochs = np.random.randint(1, max_local_epochs // 2)
+
+        for epoch in range(max_local_epochs):
+            for i, (x, y) in enumerate(trainloader):
+                if type(x) == type([]):
+                    x[0] = x[0].to(self.device)
+                else:
+                    x = x.to(self.device)
+                y = y.to(self.device)
+                if self.train_slow:
+                    time.sleep(0.1 * np.abs(np.random.rand()))
+                output = self.model(x)
+                loss = self.loss(output, y)
+                self.optimizer.zero_grad()
+                loss.backward()
+                self.optimizer.step()
+
+        if self.learning_rate_decay:
+            self.learning_rate_scheduler.step()
+
+        self.train_time_cost['num_rounds'] += 1
+        self.train_time_cost['total_cost'] += time.time() - start_time
+        
+        if self.privacy:
+            self.client_accountant = privacy_engine.accountant
+            eps, DELTA = get_dp_params(privacy_engine)
+            print(f"Client {self.id}", f"epsilon = {eps:.2f}, delta = {DELTA}")
+
+            for param, param_dp in zip(model_origin.parameters(), self.model.parameters()):
+                param.data = param_dp.data.clone()
+            self.model = model_origin
+            self.optimizer = torch.optim.SGD(self.model.parameters(), lr=self.learning_rate)
+
+    def local_initialization(self, received_global_model):
+        # NOVO: Passar o histórico de privacidade atual para o ALA
+        self.ALA.adaptive_local_aggregation(received_global_model, self.model, self.client_accountant)
+        
+        # NOVO: Atualizar o histórico de privacidade com o que foi gasto no ALA
+        if self.privacy:
+            self.client_accountant = self.ALA.client_accountant
+
+
+
+================================================================================
+ARQUIVO: system\flcore\clients\clientavg.py
+================================================================================
+
+# PFLlib: Personalized Federated Learning Algorithm Library
+# Copyright (C) 2021  Jianqing Zhang
+
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+
+# You should have received a copy of the GNU General Public License along
+# with this program; if not, write to the Free Software Foundation, Inc.,
+# 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+
+import copy
+import torch
+import numpy as np
+import time
+from flcore.clients.clientbase import Client
+from utils.privacy import *
+
+
+class clientAVG(Client):
+    def __init__(self, args, id, train_samples, test_samples, **kwargs):
+        super().__init__(args, id, train_samples, test_samples, **kwargs)
+        self.client_accountant = None
+
+    def train(self):
+        trainloader = self.load_train_data()
+        # self.model.to(self.device)
+        self.model.train()
+
+        # differential privacy
+        if self.privacy:
+            model_origin = copy.deepcopy(self.model)
+            self.model, self.optimizer, trainloader, privacy_engine = \
+                initialize_dp(self.model, self.optimizer, trainloader, self.dp_sigma, self.client_accountant)
+        
+        start_time = time.time()
+
+        max_local_epochs = self.local_epochs
+        if self.train_slow:
+            max_local_epochs = np.random.randint(1, max_local_epochs // 2)
+
+        for epoch in range(max_local_epochs):
+            for i, (x, y) in enumerate(trainloader):
+                if type(x) == type([]):
+                    x[0] = x[0].to(self.device)
+                else:
+                    x = x.to(self.device)
+                y = y.to(self.device)
+                if self.train_slow:
+                    time.sleep(0.1 * np.abs(np.random.rand()))
+                output = self.model(x)
+                loss = self.loss(output, y)
+                self.optimizer.zero_grad()
+                loss.backward()
+                self.optimizer.step()
+
+        # self.model.cpu()
+
+        if self.learning_rate_decay:
+            self.learning_rate_scheduler.step()
+
+        self.train_time_cost['num_rounds'] += 1
+        self.train_time_cost['total_cost'] += time.time() - start_time
+
+        if self.privacy:
+            self.client_accountant = privacy_engine.accountant
+            eps, DELTA = get_dp_params(privacy_engine)
+            print(f"Client {self.id}", f"epsilon = {eps:.2f}, delta = {DELTA}")
+
+            for param, param_dp in zip(model_origin.parameters(), self.model.parameters()):
+                param.data = param_dp.data.clone()
+            self.model = model_origin
+            self.optimizer = torch.optim.SGD(self.model.parameters(), lr=self.learning_rate)
+
+
+
+
+================================================================================
+ARQUIVO: system\flcore\clients\clientscaffold.py
+================================================================================
+
+# PFLlib: Personalized Federated Learning Algorithm Library
+# Copyright (C) 2021  Jianqing Zhang
+
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+
+# You should have received a copy of the GNU General Public License along
+# with this program; if not, write to the Free Software Foundation, Inc.,
+# 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+
+import copy
+import torch
+import numpy as np
+import time
+from flcore.clients.clientbase import Client
+from flcore.optimizers.fedoptimizer import SCAFFOLDOptimizer
+from utils.privacy import *
+
+
+class clientSCAFFOLD(Client):
+    def __init__(self, args, id, train_samples, test_samples, **kwargs):
+        super().__init__(args, id, train_samples, test_samples, **kwargs)
+
+        self.optimizer = SCAFFOLDOptimizer(self.model.parameters(), lr=self.learning_rate)
+        self.learning_rate_scheduler = torch.optim.lr_scheduler.ExponentialLR(
+            optimizer=self.optimizer, 
+            gamma=args.learning_rate_decay_gamma
+        )
+
+        self.client_c = []
+        for param in self.model.parameters():
+            self.client_c.append(torch.zeros_like(param))
+        self.global_c = None
+        self.global_model = None
+        self.client_accountant = None
+        self.max_local_epochs = self.local_epochs # Inicializa com o valor padrão
+
+    def train(self):
+        trainloader = self.load_train_data()
+        # self.model.to(self.device)
+        self.model.train()
+
+        # differential privacy
+        if self.privacy:
+            model_origin = copy.deepcopy(self.model)
+            self.model, self.optimizer, trainloader, privacy_engine = \
+                initialize_dp(self.model, self.optimizer, trainloader, self.dp_sigma, self.client_accountant)
+
+        start_time = time.time()
+
+        max_local_epochs = self.local_epochs
+        if self.train_slow:
+            max_local_epochs = np.random.randint(1, max_local_epochs // 2)
+            
+        # Salva o valor para ser usado posteriormente em delta_yc()
+        self.max_local_epochs = max_local_epochs
+
+        for epoch in range(max_local_epochs):
+            for i, (x, y) in enumerate(trainloader):
+                if type(x) == type([]):
+                    x[0] = x[0].to(self.device)
+                else:
+                    x = x.to(self.device)
+                y = y.to(self.device)
+                if self.train_slow:
+                    time.sleep(0.1 * np.abs(np.random.rand()))
+                output = self.model(x)
+                loss = self.loss(output, y)
+                self.optimizer.zero_grad()
+                loss.backward()
+                
+                # Opacus wrap pode interferir com argumentos extras no step.
+                # Se estiver usando DP, a chamada do step pode precisar de adaptação dependendo da versão do Opacus.
+                if self.privacy:
+                    self.optimizer.original_optimizer.server_cs = self.global_c
+                    self.optimizer.original_optimizer.client_cs = self.client_c
+                    self.optimizer.step() # Para o Opacus adicionar o ruído
+                else:
+                    self.optimizer.step(self.global_c, self.client_c)
+
+        # self.model.cpu()
+        self.num_batches = len(trainloader)
+        self.update_yc(max_local_epochs)
+        # self.delta_c, self.delta_y = self.delta_yc()
+
+        if self.learning_rate_decay:
+            self.learning_rate_scheduler.step()
+
+        self.train_time_cost['num_rounds'] += 1
+        self.train_time_cost['total_cost'] += time.time() - start_time
+            
+        if self.privacy:
+            self.client_accountant = privacy_engine.accountant
+            eps, DELTA = get_dp_params(privacy_engine)
+            print(f"Client {self.id}", f"epsilon = {eps:.2f}, delta = {DELTA}")
+
+            for param, param_dp in zip(model_origin.parameters(), self.model.parameters()):
+                param.data = param_dp.data.clone()
+            self.model = model_origin
+            self.optimizer = SCAFFOLDOptimizer(self.model.parameters(), lr=self.learning_rate)
+        
+    def set_parameters(self, model, global_c):
+        for new_param, old_param in zip(model.parameters(), self.model.parameters()):
+            old_param.data = new_param.data.clone()
+
+        self.global_c = global_c
+        self.global_model = model
+
+    def update_yc(self, max_local_epochs):
+        for ci, c, x, yi in zip(self.client_c, self.global_c, self.global_model.parameters(), self.model.parameters()):
+            ci.data = ci - c + 1/self.num_batches/max_local_epochs/self.learning_rate * (x - yi)
+
+    def delta_yc(self):
+        delta_y = []
+        delta_c = []
+        for c, x, yi in zip(self.global_c, self.global_model.parameters(), self.model.parameters()):
+            delta_y.append(yi - x)
+            # Utiliza self.max_local_epochs que foi salvo durante o train()
+            delta_c.append(- c + 1/self.num_batches/self.max_local_epochs/self.learning_rate * (x - yi))
+
+        return delta_y, delta_c
+
+
+
+================================================================================
+ARQUIVO: system\flcore\clients\clientbase.py
+================================================================================
+
+# PFLlib: Personalized Federated Learning Algorithm Library
+# Copyright (C) 2021  Jianqing Zhang
+
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+
+# You should have received a copy of the GNU General Public License along
+# with this program; if not, write to the Free Software Foundation, Inc.,
+# 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+
+import copy
+import torch
+import torch.nn as nn
+import numpy as np
+import os
+from torch.utils.data import DataLoader
+from sklearn.preprocessing import label_binarize
+from sklearn import metrics
+from utils.data_utils import read_client_data
+
+
+class Client(object):
+    """
+    Base class for clients in federated learning.
+    """
+
+    def __init__(self, args, id, train_samples, test_samples, **kwargs):
+        torch.manual_seed(0)
+        self.model = copy.deepcopy(args.model)
+        self.algorithm = args.algorithm
+        self.dataset = args.dataset
+        self.device = args.device
+        self.id = id  # integer
+        self.save_folder_name = args.save_folder_name
+
+        self.num_classes = args.num_classes
+        self.train_samples = train_samples
+        self.test_samples = test_samples
+        self.batch_size = args.batch_size
+        self.learning_rate = args.local_learning_rate
+        self.local_epochs = args.local_epochs
+
+        # check BatchNorm
+        self.has_BatchNorm = False
+        for layer in self.model.children():
+            if isinstance(layer, nn.BatchNorm2d):
+                self.has_BatchNorm = True
+                break
+
+        self.train_slow = kwargs['train_slow']
+        self.send_slow = kwargs['send_slow']
+        self.train_time_cost = {'num_rounds': 0, 'total_cost': 0.0}
+        self.send_time_cost = {'num_rounds': 0, 'total_cost': 0.0}
+
+        self.privacy = args.privacy
+        self.dp_sigma = args.dp_sigma
+
+        self.loss = nn.CrossEntropyLoss()
+        self.optimizer = torch.optim.SGD(self.model.parameters(), lr=self.learning_rate)
+        self.learning_rate_scheduler = torch.optim.lr_scheduler.ExponentialLR(
+            optimizer=self.optimizer, 
+            gamma=args.learning_rate_decay_gamma
+        )
+        self.learning_rate_decay = args.learning_rate_decay
+
+
+    def load_train_data(self, batch_size=None):
+        if batch_size == None:
+            batch_size = self.batch_size
+        train_data = read_client_data(self.dataset, self.id, is_train=True)
+        return DataLoader(train_data, batch_size, drop_last=True, shuffle=True)
+
+    def load_test_data(self, batch_size=None):
+        if batch_size == None:
+            batch_size = self.batch_size
+        test_data = read_client_data(self.dataset, self.id, is_train=False)
+        return DataLoader(test_data, batch_size, drop_last=False, shuffle=True)
+        
+    def set_parameters(self, model):
+        for new_param, old_param in zip(model.parameters(), self.model.parameters()):
+            old_param.data = new_param.data.clone()
+
+    def clone_model(self, model, target):
+        for param, target_param in zip(model.parameters(), target.parameters()):
+            target_param.data = param.data.clone()
+            # target_param.grad = param.grad.clone()
+
+    def update_parameters(self, model, new_params):
+        for param, new_param in zip(model.parameters(), new_params):
+            param.data = new_param.data.clone()
+
+    def test_metrics(self):
+        testloaderfull = self.load_test_data()
+        # self.model = self.load_model('model')
+        # self.model.to(self.device)
+        self.model.eval()
+
+        test_acc = 0
+        test_num = 0
+        y_prob = []
+        y_true = []
+        
+        with torch.no_grad():
+            for x, y in testloaderfull:
+                if type(x) == type([]):
+                    x[0] = x[0].to(self.device)
+                else:
+                    x = x.to(self.device)
+                y = y.to(self.device)
+                output = self.model(x)
+
+                test_acc += (torch.sum(torch.argmax(output, dim=1) == y)).item()
+                test_num += y.shape[0]
+
+                y_prob.append(output.detach().cpu().numpy())
+                nc = self.num_classes
+                if self.num_classes == 2:
+                    nc += 1
+                lb = label_binarize(y.detach().cpu().numpy(), classes=np.arange(nc))
+                if self.num_classes == 2:
+                    lb = lb[:, :2]
+                y_true.append(lb)
+
+        # self.model.cpu()
+        # self.save_model(self.model, 'model')
+
+        y_prob = np.concatenate(y_prob, axis=0)
+        y_true = np.concatenate(y_true, axis=0)
+
+        auc = metrics.roc_auc_score(y_true, y_prob, average='micro')
+        
+        return test_acc, test_num, auc
+
+    def train_metrics(self):
+        trainloader = self.load_train_data()
+        # self.model = self.load_model('model')
+        # self.model.to(self.device)
+        self.model.eval()
+
+        train_num = 0
+        losses = 0
+        with torch.no_grad():
+            for x, y in trainloader:
+                if type(x) == type([]):
+                    x[0] = x[0].to(self.device)
+                else:
+                    x = x.to(self.device)
+                y = y.to(self.device)
+                output = self.model(x)
+                loss = self.loss(output, y)
+                train_num += y.shape[0]
+                losses += loss.item() * y.shape[0]
+
+        # self.model.cpu()
+        # self.save_model(self.model, 'model')
+
+        return losses, train_num
+
+    # def get_next_train_batch(self):
+    #     try:
+    #         # Samples a new batch for persionalizing
+    #         (x, y) = next(self.iter_trainloader)
+    #     except StopIteration:
+    #         # restart the generator if the previous generator is exhausted.
+    #         self.iter_trainloader = iter(self.trainloader)
+    #         (x, y) = next(self.iter_trainloader)
+
+    #     if type(x) == type([]):
+    #         x = x[0]
+    #     x = x.to(self.device)
+    #     y = y.to(self.device)
+
+    #     return x, y
+
+
+    def save_item(self, item, item_name, item_path=None):
+        if item_path == None:
+            item_path = self.save_folder_name
+        if not os.path.exists(item_path):
+            os.makedirs(item_path)
+        torch.save(item, os.path.join(item_path, "client_" + str(self.id) + "_" + item_name + ".pt"))
+
+    def load_item(self, item_name, item_path=None):
+        if item_path == None:
+            item_path = self.save_folder_name
+        return torch.load(os.path.join(item_path, "client_" + str(self.id) + "_" + item_name + ".pt"))
+
+    # @staticmethod
+    # def model_exists():
+    #     return os.path.exists(os.path.join("models", "server" + ".pt"))
+
+
+
+================================================================================
+ARQUIVO: system\flcore\servers\serverala.py
+================================================================================
+
+# PFLlib: Personalized Federated Learning Algorithm Library
+# Copyright (C) 2021  Jianqing Zhang
+
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+
+# You should have received a copy of the GNU General Public License along
+# with this program; if not, write to the Free Software Foundation, Inc.,
+# 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+
+import time
+from flcore.clients.clientala import clientALA
+from flcore.servers.serverbase import Server
+from threading import Thread
+
+
+class FedALA(Server):
+    def __init__(self, args, times):
+        super().__init__(args, times)
+
+        # select slow clients
+        self.set_slow_clients()
+        self.set_clients(clientALA)
+
+        print(f"\nJoin ratio / total clients: {self.join_ratio} / {self.num_clients}")
+        print("Finished creating server and clients.")
+
+        # self.load_model()
+        self.Budget = []
+
+
+    def train(self):
+        for i in range(self.global_rounds+1):
+            s_t = time.time()
+            self.selected_clients = self.select_clients()
+            self.send_models()
+
+            if i%self.eval_gap == 0:
+                print(f"\n-------------Round number: {i}-------------")
+                print("\nEvaluate global model")
+                self.evaluate()
+
+            for client in self.selected_clients:
+                client.train()
+
+            # threads = [Thread(target=client.train)
+            #            for client in self.selected_clients]
+            # [t.start() for t in threads]
+            # [t.join() for t in threads]
+
+            self.receive_models()
+            if self.dlg_eval and i%self.dlg_gap == 0:
+                self.call_dlg(i)
+            self.aggregate_parameters()
+
+            self.Budget.append(time.time() - s_t)
+            print('-'*25, 'time cost', '-'*25, self.Budget[-1])
+
+            if self.auto_break and self.check_done(acc_lss=[self.rs_test_acc], top_cnt=self.top_cnt):
+                break
+
+        print("\nBest accuracy.")
+        # self.print_(max(self.rs_test_acc), max(
+        #     self.rs_train_acc), min(self.rs_train_loss))
+        print(max(self.rs_test_acc))
+        print("\nAverage time cost per round.")
+        print(sum(self.Budget[1:])/len(self.Budget[1:]))
+
+        self.save_results()
+        self.save_global_model()
+
+        if self.num_new_clients > 0:
+            self.eval_new_clients = True
+            self.set_new_clients(clientALA)
+            print(f"\n-------------Fine tuning round-------------")
+            print("\nEvaluate new clients")
+            self.evaluate()
+
+
+    def send_models(self):
+        assert (len(self.clients) > 0)
+
+        for client in self.clients:
+            client.local_initialization(self.global_model)
+
+
+================================================================================
+ARQUIVO: system\flcore\servers\serveravg.py
+================================================================================
+
+# PFLlib: Personalized Federated Learning Algorithm Library
+# Copyright (C) 2021  Jianqing Zhang
+
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+
+# You should have received a copy of the GNU General Public License along
+# with this program; if not, write to the Free Software Foundation, Inc.,
+# 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+
+import time
+from flcore.clients.clientavg import clientAVG
+from flcore.servers.serverbase import Server
+from threading import Thread
+
+
+class FedAvg(Server):
+    def __init__(self, args, times):
+        super().__init__(args, times)
+
+        # select slow clients
+        self.set_slow_clients()
+        self.set_clients(clientAVG)
+
+        print(f"\nJoin ratio / total clients: {self.join_ratio} / {self.num_clients}")
+        print("Finished creating server and clients.")
+
+        # self.load_model()
+        self.Budget = []
+
+
+    def train(self):
+        for i in range(self.global_rounds+1):
+            s_t = time.time()
+            self.selected_clients = self.select_clients()
+            self.send_models()
+
+            if i%self.eval_gap == 0:
+                print(f"\n-------------Round number: {i}-------------")
+                print("\nEvaluate global model")
+                self.evaluate()
+
+            for client in self.selected_clients:
+                client.train()
+
+            # threads = [Thread(target=client.train)
+            #            for client in self.selected_clients]
+            # [t.start() for t in threads]
+            # [t.join() for t in threads]
+
+            self.receive_models()
+            if self.dlg_eval and i%self.dlg_gap == 0:
+                self.call_dlg(i)
+            self.aggregate_parameters()
+
+            self.Budget.append(time.time() - s_t)
+            print('-'*25, 'time cost', '-'*25, self.Budget[-1])
+
+            if self.auto_break and self.check_done(acc_lss=[self.rs_test_acc], top_cnt=self.top_cnt):
+                break
+
+        print("\nBest accuracy.")
+        # self.print_(max(self.rs_test_acc), max(
+        #     self.rs_train_acc), min(self.rs_train_loss))
+        print(max(self.rs_test_acc))
+        print("\nAverage time cost per round.")
+        print(sum(self.Budget[1:])/len(self.Budget[1:]))
+
+        self.save_results()
+        self.save_global_model()
+
+        if self.num_new_clients > 0:
+            self.eval_new_clients = True
+            self.set_new_clients(clientAVG)
+            print(f"\n-------------Fine tuning round-------------")
+            print("\nEvaluate new clients")
+            self.evaluate()
+
+
+
+================================================================================
+ARQUIVO: system\flcore\servers\serverscaffold.py
+================================================================================
+
+# PFLlib: Personalized Federated Learning Algorithm Library
+# Copyright (C) 2021  Jianqing Zhang
+
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+
+# You should have received a copy of the GNU General Public License along
+# with this program; if not, write to the Free Software Foundation, Inc.,
+# 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+
+import copy
+import random
+import time
+import torch
+from flcore.clients.clientscaffold import clientSCAFFOLD
+from flcore.servers.serverbase import Server
+from threading import Thread
+
+
+class SCAFFOLD(Server):
+    def __init__(self, args, times):
+        super().__init__(args, times)
+
+        # select slow clients
+        self.set_slow_clients()
+        self.set_clients(clientSCAFFOLD)
+
+        print(f"\nJoin ratio / total clients: {self.join_ratio} / {self.num_clients}")
+        print("Finished creating server and clients.")
+
+        # self.load_model()
+        self.Budget = []
+
+        self.server_learning_rate = args.server_learning_rate
+        self.global_c = []
+        for param in self.global_model.parameters():
+            self.global_c.append(torch.zeros_like(param))
+
+
+    def train(self):
+        for i in range(self.global_rounds+1):
+            s_t = time.time()
+            self.selected_clients = self.select_clients()
+            self.send_models()
+
+            if i%self.eval_gap == 0:
+                print(f"\n-------------Round number: {i}-------------")
+                print("\nEvaluate global model")
+                self.evaluate()
+
+            for client in self.selected_clients:
+                client.train()
+
+            # threads = [Thread(target=client.train)
+            #            for client in self.selected_clients]
+            # [t.start() for t in threads]
+            # [t.join() for t in threads]
+
+            self.receive_models()
+            if self.dlg_eval and i%self.dlg_gap == 0:
+                self.call_dlg(i)
+            self.aggregate_parameters()
+
+            self.Budget.append(time.time() - s_t)
+            print('-'*25, 'time cost', '-'*25, self.Budget[-1])
+
+            if self.auto_break and self.check_done(acc_lss=[self.rs_test_acc], top_cnt=self.top_cnt):
+                break
+
+        print("\nBest accuracy.")
+        # self.print_(max(self.rs_test_acc), max(
+        #     self.rs_train_acc), min(self.rs_train_loss))
+        print(max(self.rs_test_acc))
+        print("\nAverage time cost per round.")
+        print(sum(self.Budget[1:])/len(self.Budget[1:]))
+
+        self.save_results()
+        self.save_global_model()
+
+        if self.num_new_clients > 0:
+            self.eval_new_clients = True
+            self.set_new_clients(clientSCAFFOLD)
+            print(f"\n-------------Fine tuning round-------------")
+            print("\nEvaluate new clients")
+            self.evaluate()
+
+
+    def send_models(self):
+        assert (len(self.clients) > 0)
+
+        for client in self.clients:
+            start_time = time.time()
+            
+            client.set_parameters(self.global_model, self.global_c)
+
+            client.send_time_cost['num_rounds'] += 1
+            client.send_time_cost['total_cost'] += 2 * (time.time() - start_time)
+
+    def receive_models(self):
+        assert (len(self.selected_clients) > 0)
+
+        active_clients = random.sample(
+            self.selected_clients, int((1-self.client_drop_rate) * self.current_num_join_clients))
+
+        self.uploaded_ids = []
+        self.uploaded_weights = []
+        tot_samples = 0
+        # self.delta_ys = []
+        # self.delta_cs = []
+        for client in active_clients:
+            try:
+                client_time_cost = client.train_time_cost['total_cost'] / client.train_time_cost['num_rounds'] + \
+                        client.send_time_cost['total_cost'] / client.send_time_cost['num_rounds']
+            except ZeroDivisionError:
+                client_time_cost = 0
+            if client_time_cost <= self.time_threthold:
+                tot_samples += client.train_samples
+                self.uploaded_ids.append(client.id)
+                self.uploaded_weights.append(client.train_samples)
+                # self.delta_ys.append(client.delta_y)
+                # self.delta_cs.append(client.delta_c)
+        for i, w in enumerate(self.uploaded_weights):
+            self.uploaded_weights[i] = w / tot_samples
+
+    def aggregate_parameters(self):        
+        # original version
+        # for dy, dc in zip(self.delta_ys, self.delta_cs):
+        #     for server_param, client_param in zip(self.global_model.parameters(), dy):
+        #         server_param.data += client_param.data.clone() / self.num_join_clients * self.server_learning_rate
+        #     for server_param, client_param in zip(self.global_c, dc):
+        #         server_param.data += client_param.data.clone() / self.num_clients
+        
+        # save GPU memory
+        global_model = copy.deepcopy(self.global_model)
+        global_c = copy.deepcopy(self.global_c)
+        for cid in self.uploaded_ids:
+            dy, dc = self.clients[cid].delta_yc()
+            for server_param, client_param in zip(global_model.parameters(), dy):
+                server_param.data += client_param.data.clone() / self.num_join_clients * self.server_learning_rate
+            for server_param, client_param in zip(global_c, dc):
+                server_param.data += client_param.data.clone() / self.num_clients
+        self.global_model = global_model
+        self.global_c = global_c
+
+    # fine-tuning on new clients
+    def fine_tuning_new_clients(self):
+        for client in self.new_clients:
+            client.set_parameters(self.global_model, self.global_c)
+            opt = torch.optim.SGD(client.model.parameters(), lr=self.learning_rate)
+            CEloss = torch.nn.CrossEntropyLoss()
+            trainloader = client.load_train_data()
+            client.model.train()
+            for e in range(self.fine_tuning_epoch_new):
+                for i, (x, y) in enumerate(trainloader):
+                    if type(x) == type([]):
+                        x[0] = x[0].to(client.device)
+                    else:
+                        x = x.to(client.device)
+                    y = y.to(client.device)
+                    output = client.model(x)
+                    loss = CEloss(output, y)
+                    opt.zero_grad()
+                    loss.backward()
+                    opt.step()
+
+
+================================================================================
+ARQUIVO: system\flcore\servers\serverbase.py
+================================================================================
+
+# PFLlib: Personalized Federated Learning Algorithm Library
+# Copyright (C) 2021  Jianqing Zhang
+
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+
+# You should have received a copy of the GNU General Public License along
+# with this program; if not, write to the Free Software Foundation, Inc.,
+# 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+
+import torch
+import os
+import numpy as np
+import h5py
+import copy
+import time
+import random
+from utils.data_utils import read_client_data
+from utils.dlg import DLG
+
+
+class Server(object):
+    def __init__(self, args, times):
+        # Set up the main attributes
+        self.args = args
+        self.device = args.device
+        self.dataset = args.dataset
+        self.num_classes = args.num_classes
+        self.global_rounds = args.global_rounds
+        self.local_epochs = args.local_epochs
+        self.batch_size = args.batch_size
+        self.learning_rate = args.local_learning_rate
+        self.global_model = copy.deepcopy(args.model)
+        self.num_clients = args.num_clients
+        self.join_ratio = args.join_ratio
+        self.random_join_ratio = args.random_join_ratio
+        self.num_join_clients = int(self.num_clients * self.join_ratio)
+        self.current_num_join_clients = self.num_join_clients
+        self.algorithm = args.algorithm
+        self.time_select = args.time_select
+        self.goal = args.goal
+        self.time_threthold = args.time_threthold
+        self.save_folder_name = args.save_folder_name
+        self.top_cnt = 100
+        self.auto_break = args.auto_break
+
+        self.clients = []
+        self.selected_clients = []
+        self.train_slow_clients = []
+        self.send_slow_clients = []
+
+        self.uploaded_weights = []
+        self.uploaded_ids = []
+        self.uploaded_models = []
+
+        self.rs_test_acc = []
+        self.rs_test_auc = []
+        self.rs_train_loss = []
+
+        self.times = times
+        self.eval_gap = args.eval_gap
+        self.client_drop_rate = args.client_drop_rate
+        self.train_slow_rate = args.train_slow_rate
+        self.send_slow_rate = args.send_slow_rate
+
+        self.dlg_eval = args.dlg_eval
+        self.dlg_gap = args.dlg_gap
+        self.batch_num_per_client = args.batch_num_per_client
+
+        self.num_new_clients = args.num_new_clients
+        self.new_clients = []
+        self.eval_new_clients = False
+        self.fine_tuning_epoch_new = args.fine_tuning_epoch_new
+
+    def set_clients(self, clientObj):
+        for i, train_slow, send_slow in zip(range(self.num_clients), self.train_slow_clients, self.send_slow_clients):
+            train_data = read_client_data(self.dataset, i, is_train=True)
+            test_data = read_client_data(self.dataset, i, is_train=False)
+            client = clientObj(self.args, 
+                            id=i, 
+                            train_samples=len(train_data), 
+                            test_samples=len(test_data), 
+                            train_slow=train_slow, 
+                            send_slow=send_slow)
+            self.clients.append(client)
+
+    # random select slow clients
+    def select_slow_clients(self, slow_rate):
+        slow_clients = [False for i in range(self.num_clients)]
+        idx = [i for i in range(self.num_clients)]
+        idx_ = np.random.choice(idx, int(slow_rate * self.num_clients))
+        for i in idx_:
+            slow_clients[i] = True
+
+        return slow_clients
+
+    def set_slow_clients(self):
+        self.train_slow_clients = self.select_slow_clients(
+            self.train_slow_rate)
+        self.send_slow_clients = self.select_slow_clients(
+            self.send_slow_rate)
+
+    def select_clients(self):
+        if self.random_join_ratio:
+            self.current_num_join_clients = np.random.choice(range(self.num_join_clients, self.num_clients+1), 1, replace=False)[0]
+        else:
+            self.current_num_join_clients = self.num_join_clients
+        selected_clients = list(np.random.choice(self.clients, self.current_num_join_clients, replace=False))
+
+        return selected_clients
+
+    def send_models(self):
+        assert (len(self.clients) > 0)
+
+        for client in self.clients:
+            start_time = time.time()
+            
+            client.set_parameters(self.global_model)
+
+            client.send_time_cost['num_rounds'] += 1
+            client.send_time_cost['total_cost'] += 2 * (time.time() - start_time)
+
+    def receive_models(self):
+        assert (len(self.selected_clients) > 0)
+
+        active_clients = random.sample(
+            self.selected_clients, int((1-self.client_drop_rate) * self.current_num_join_clients))
+
+        self.uploaded_ids = []
+        self.uploaded_weights = []
+        self.uploaded_models = []
+        tot_samples = 0
+        for client in active_clients:
+            try:
+                client_time_cost = client.train_time_cost['total_cost'] / client.train_time_cost['num_rounds'] + \
+                        client.send_time_cost['total_cost'] / client.send_time_cost['num_rounds']
+            except ZeroDivisionError:
+                client_time_cost = 0
+            if client_time_cost <= self.time_threthold:
+                tot_samples += client.train_samples
+                self.uploaded_ids.append(client.id)
+                self.uploaded_weights.append(client.train_samples)
+                self.uploaded_models.append(client.model)
+        for i, w in enumerate(self.uploaded_weights):
+            self.uploaded_weights[i] = w / tot_samples
+
+    def aggregate_parameters(self):
+        assert (len(self.uploaded_models) > 0)
+
+        self.global_model = copy.deepcopy(self.uploaded_models[0])
+        for param in self.global_model.parameters():
+            param.data.zero_()
+            
+        for w, client_model in zip(self.uploaded_weights, self.uploaded_models):
+            self.add_parameters(w, client_model)
+
+    def add_parameters(self, w, client_model):
+        for server_param, client_param in zip(self.global_model.parameters(), client_model.parameters()):
+            server_param.data += client_param.data.clone() * w
+
+    def save_global_model(self):
+        model_path = os.path.join("models", self.dataset)
+        if not os.path.exists(model_path):
+            os.makedirs(model_path)
+        model_path = os.path.join(model_path, self.algorithm + "_server" + ".pt")
+        torch.save(self.global_model, model_path)
+
+    def load_model(self):
+        model_path = os.path.join("models", self.dataset)
+        model_path = os.path.join(model_path, self.algorithm + "_server" + ".pt")
+        assert (os.path.exists(model_path))
+        self.global_model = torch.load(model_path)
+
+    def model_exists(self):
+        model_path = os.path.join("models", self.dataset)
+        model_path = os.path.join(model_path, self.algorithm + "_server" + ".pt")
+        return os.path.exists(model_path)
+        
+    def save_results(self):
+        algo = self.dataset + "_" + self.algorithm
+        result_path = "../results/"
+        if not os.path.exists(result_path):
+            os.makedirs(result_path)
+
+        if (len(self.rs_test_acc)):
+            algo = algo + "_" + self.goal + "_" + str(self.times)
+            file_path = result_path + "{}.h5".format(algo)
+            print("File path: " + file_path)
+
+            with h5py.File(file_path, 'w') as hf:
+                hf.create_dataset('rs_test_acc', data=self.rs_test_acc)
+                hf.create_dataset('rs_test_auc', data=self.rs_test_auc)
+                hf.create_dataset('rs_train_loss', data=self.rs_train_loss)
+
+    def save_item(self, item, item_name):
+        if not os.path.exists(self.save_folder_name):
+            os.makedirs(self.save_folder_name)
+        torch.save(item, os.path.join(self.save_folder_name, "server_" + item_name + ".pt"))
+
+    def load_item(self, item_name):
+        return torch.load(os.path.join(self.save_folder_name, "server_" + item_name + ".pt"))
+
+    def test_metrics(self):
+        if self.eval_new_clients and self.num_new_clients > 0:
+            self.fine_tuning_new_clients()
+            return self.test_metrics_new_clients()
+        
+        num_samples = []
+        tot_correct = []
+        tot_auc = []
+        for c in self.clients:
+            ct, ns, auc = c.test_metrics()
+            tot_correct.append(ct*1.0)
+            tot_auc.append(auc*ns)
+            num_samples.append(ns)
+
+        ids = [c.id for c in self.clients]
+
+        return ids, num_samples, tot_correct, tot_auc
+
+    def train_metrics(self):
+        if self.eval_new_clients and self.num_new_clients > 0:
+            return [0], [1], [0]
+        
+        num_samples = []
+        losses = []
+        for c in self.clients:
+            cl, ns = c.train_metrics()
+            num_samples.append(ns)
+            losses.append(cl*1.0)
+
+        ids = [c.id for c in self.clients]
+
+        return ids, num_samples, losses
+
+    # evaluate selected clients
+    def evaluate(self, acc=None, loss=None):
+        stats = self.test_metrics()
+        stats_train = self.train_metrics()
+
+        test_acc = sum(stats[2])*1.0 / sum(stats[1])
+        test_auc = sum(stats[3])*1.0 / sum(stats[1])
+        train_loss = sum(stats_train[2])*1.0 / sum(stats_train[1])
+        accs = [a / n for a, n in zip(stats[2], stats[1])]
+        aucs = [a / n for a, n in zip(stats[3], stats[1])]
+        
+        if acc == None:
+            self.rs_test_acc.append(test_acc)
+        else:
+            acc.append(test_acc)
+        
+        if loss == None:
+            self.rs_train_loss.append(train_loss)
+        else:
+            loss.append(train_loss)
+
+        print("Averaged Train Loss: {:.4f}".format(train_loss))
+        print("Averaged Test Accurancy: {:.4f}".format(test_acc))
+        print("Averaged Test AUC: {:.4f}".format(test_auc))
+        # self.print_(test_acc, train_acc, train_loss)
+        print("Std Test Accurancy: {:.4f}".format(np.std(accs)))
+        print("Std Test AUC: {:.4f}".format(np.std(aucs)))
+
+    def print_(self, test_acc, test_auc, train_loss):
+        print("Average Test Accurancy: {:.4f}".format(test_acc))
+        print("Average Test AUC: {:.4f}".format(test_auc))
+        print("Average Train Loss: {:.4f}".format(train_loss))
+
+    def check_done(self, acc_lss, top_cnt=None, div_value=None):
+        for acc_ls in acc_lss:
+            if top_cnt != None and div_value != None:
+                find_top = len(acc_ls) - torch.topk(torch.tensor(acc_ls), 1).indices[0] > top_cnt
+                find_div = len(acc_ls) > 1 and np.std(acc_ls[-top_cnt:]) < div_value
+                if find_top and find_div:
+                    pass
+                else:
+                    return False
+            elif top_cnt != None:
+                find_top = len(acc_ls) - torch.topk(torch.tensor(acc_ls), 1).indices[0] > top_cnt
+                if find_top:
+                    pass
+                else:
+                    return False
+            elif div_value != None:
+                find_div = len(acc_ls) > 1 and np.std(acc_ls[-top_cnt:]) < div_value
+                if find_div:
+                    pass
+                else:
+                    return False
+            else:
+                raise NotImplementedError
+        return True
+
+    def call_dlg(self, R):
+        # items = []
+        cnt = 0
+        psnr_val = 0
+        for cid, client_model in zip(self.uploaded_ids, self.uploaded_models):
+            client_model.eval()
+            origin_grad = []
+            for gp, pp in zip(self.global_model.parameters(), client_model.parameters()):
+                origin_grad.append(gp.data - pp.data)
+
+            target_inputs = []
+            trainloader = self.clients[cid].load_train_data()
+            with torch.no_grad():
+                for i, (x, y) in enumerate(trainloader):
+                    if i >= self.batch_num_per_client:
+                        break
+
+                    if type(x) == type([]):
+                        x[0] = x[0].to(self.device)
+                    else:
+                        x = x.to(self.device)
+                    y = y.to(self.device)
+                    output = client_model(x)
+                    target_inputs.append((x, output))
+
+            d = DLG(client_model, origin_grad, target_inputs)
+            if d is not None:
+                psnr_val += d
+                cnt += 1
+            
+            # items.append((client_model, origin_grad, target_inputs))
+                
+        if cnt > 0:
+            print('PSNR value is {:.2f} dB'.format(psnr_val / cnt))
+        else:
+            print('PSNR error')
+
+        # self.save_item(items, f'DLG_{R}')
+
+    def set_new_clients(self, clientObj):
+        for i in range(self.num_clients, self.num_clients + self.num_new_clients):
+            train_data = read_client_data(self.dataset, i, is_train=True)
+            test_data = read_client_data(self.dataset, i, is_train=False)
+            client = clientObj(self.args, 
+                            id=i, 
+                            train_samples=len(train_data), 
+                            test_samples=len(test_data), 
+                            train_slow=False, 
+                            send_slow=False)
+            self.new_clients.append(client)
+
+    # fine-tuning on new clients
+    def fine_tuning_new_clients(self):
+        for client in self.new_clients:
+            client.set_parameters(self.global_model)
+            opt = torch.optim.SGD(client.model.parameters(), lr=self.learning_rate)
+            CEloss = torch.nn.CrossEntropyLoss()
+            trainloader = client.load_train_data()
+            client.model.train()
+            for e in range(self.fine_tuning_epoch_new):
+                for i, (x, y) in enumerate(trainloader):
+                    if type(x) == type([]):
+                        x[0] = x[0].to(client.device)
+                    else:
+                        x = x.to(client.device)
+                    y = y.to(client.device)
+                    output = client.model(x)
+                    loss = CEloss(output, y)
+                    opt.zero_grad()
+                    loss.backward()
+                    opt.step()
+
+    # evaluating on new clients
+    def test_metrics_new_clients(self):
+        num_samples = []
+        tot_correct = []
+        tot_auc = []
+        for c in self.new_clients:
+            ct, ns, auc = c.test_metrics()
+            tot_correct.append(ct*1.0)
+            tot_auc.append(auc*ns)
+            num_samples.append(ns)
+
+        ids = [c.id for c in self.new_clients]
+
+        return ids, num_samples, tot_correct, tot_auc
+
+
+
+================================================================================
+ARQUIVO: system\flcore\trainmodel\models.py
+================================================================================
+
+# PFLlib: Personalized Federated Learning Algorithm Library
+# Copyright (C) 2021  Jianqing Zhang
+
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+
+# You should have received a copy of the GNU General Public License along
+# with this program; if not, write to the Free Software Foundation, Inc.,
+# 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+batch_size = 10
+
+
+# split an original model into a base and a head
+class BaseHeadSplit(nn.Module):
+    def __init__(self, base, head):
+        super(BaseHeadSplit, self).__init__()
+
+        self.base = base
+        self.head = head
+        
+    def forward(self, x):
+        out = self.base(x)
+        out = self.head(out)
+
+        return out
+
+###########################################################
+
+# https://github.com/jindongwang/Deep-learning-activity-recognition/blob/master/pytorch/network.py
+class HARCNN(nn.Module):
+    def __init__(self, in_channels=9, dim_hidden=64*26, num_classes=6, conv_kernel_size=(1, 9), pool_kernel_size=(1, 2)):
+        super().__init__()
+        self.conv1 = nn.Sequential(
+            nn.Conv2d(in_channels, 32, kernel_size=conv_kernel_size),
+            nn.ReLU(),
+            nn.MaxPool2d(kernel_size=pool_kernel_size, stride=2)
+        )
+        self.conv2 = nn.Sequential(
+            nn.Conv2d(32, 64, kernel_size=conv_kernel_size),
+            nn.ReLU(),
+            nn.MaxPool2d(kernel_size=pool_kernel_size, stride=2)
+        )
+        self.fc = nn.Sequential(
+            nn.Linear(dim_hidden, 1024),
+            nn.ReLU(), 
+            nn.Linear(1024, 512),
+            nn.ReLU(), 
+            nn.Linear(512, num_classes)
+        )
+
+    def forward(self, x):
+        out = self.conv1(x)
+        out = self.conv2(out)
+        out = torch.flatten(out, 1)
+        out = self.fc(out)
+        return out
+
+
+# https://github.com/FengHZ/KD3A/blob/master/model/digit5.py
+class Digit5CNN(nn.Module):
+    def __init__(self):
+        super(Digit5CNN, self).__init__()
+        self.encoder = nn.Sequential()
+        self.encoder.add_module("conv1", nn.Conv2d(3, 64, kernel_size=5, stride=1, padding=2))
+        self.encoder.add_module("bn1", nn.BatchNorm2d(64))
+        self.encoder.add_module("relu1", nn.ReLU())
+        self.encoder.add_module("maxpool1", nn.MaxPool2d(kernel_size=3, stride=2, padding=1, ceil_mode=False))
+        self.encoder.add_module("conv2", nn.Conv2d(64, 64, kernel_size=5, stride=1, padding=2))
+        self.encoder.add_module("bn2", nn.BatchNorm2d(64))
+        self.encoder.add_module("relu2", nn.ReLU())
+        self.encoder.add_module("maxpool2", nn.MaxPool2d(kernel_size=3, stride=2, padding=1, ceil_mode=False))
+        self.encoder.add_module("conv3", nn.Conv2d(64, 128, kernel_size=5, stride=1, padding=2))
+        self.encoder.add_module("bn3", nn.BatchNorm2d(128))
+        self.encoder.add_module("relu3", nn.ReLU())
+
+        self.linear = nn.Sequential()
+        self.linear.add_module("fc1", nn.Linear(8192, 3072))
+        self.linear.add_module("bn4", nn.BatchNorm1d(3072))
+        self.linear.add_module("relu4", nn.ReLU())
+        self.linear.add_module("dropout", nn.Dropout())
+        self.linear.add_module("fc2", nn.Linear(3072, 2048))
+        self.linear.add_module("bn5", nn.BatchNorm1d(2048))
+        self.linear.add_module("relu5", nn.ReLU())
+
+        self.fc = nn.Linear(2048, 10)
+
+    def forward(self, x):
+        batch_size = x.size(0)
+        feature = self.encoder(x)
+        feature = feature.view(batch_size, -1)
+        feature = self.linear(feature)
+        out = self.fc(feature)
+        return out
+        
+
+# https://github.com/FengHZ/KD3A/blob/master/model/amazon.py
+class AmazonMLP(nn.Module):
+    def __init__(self):
+        super(AmazonMLP, self).__init__()
+        self.encoder = nn.Sequential(
+            nn.Linear(5000, 1000), 
+            # nn.BatchNorm1d(1000), 
+            nn.ReLU(), 
+            nn.Linear(1000, 500), 
+            # nn.BatchNorm1d(500), 
+            nn.ReLU(),
+            nn.Linear(500, 100), 
+            # nn.BatchNorm1d(100), 
+            nn.ReLU()
+        )
+        self.fc = nn.Linear(100, 2)
+
+    def forward(self, x):
+        out = self.encoder(x)
+        out = self.fc(out)
+        return out
+        
+
+class FedAvgCNN(nn.Module):
+    def __init__(self, in_features=1, num_classes=10, dim=1024):
+        super().__init__()
+        self.conv1 = nn.Sequential(
+            nn.Conv2d(in_features,
+                        32,
+                        kernel_size=5,
+                        padding=0,
+                        stride=1,
+                        bias=True),
+            nn.ReLU(inplace=False), 
+            nn.MaxPool2d(kernel_size=(2, 2))
+        )
+        self.conv2 = nn.Sequential(
+            nn.Conv2d(32,
+                        64,
+                        kernel_size=5,
+                        padding=0,
+                        stride=1,
+                        bias=True),
+            nn.ReLU(inplace=False), 
+            nn.MaxPool2d(kernel_size=(2, 2))
+        )
+        self.fc1 = nn.Sequential(
+            nn.Linear(dim, 512), 
+            nn.ReLU(inplace=False)
+        )
+        self.fc = nn.Linear(512, num_classes)
+
+    def forward(self, x):
+        out = self.conv1(x)
+        out = self.conv2(out)
+        out = torch.flatten(out, 1)
+        out = self.fc1(out)
+        out = self.fc(out)
+        return out
+
+# ====================================================================================================================
+
+# https://github.com/katsura-jp/fedavg.pytorch/blob/master/src/models/mlp.py
+class FedAvgMLP(nn.Module):
+    def __init__(self, in_features=784, num_classes=10, hidden_dim=200):
+        super().__init__()
+        self.fc1 = nn.Linear(in_features, hidden_dim)
+        self.fc2 = nn.Linear(hidden_dim, num_classes)
+        self.act = nn.ReLU(inplace=False)
+
+    def forward(self, x):
+        if x.ndim == 4:
+            x = x.view(x.size(0), -1)
+        x = self.act(self.fc1(x))
+        x = self.fc2(x)
+        return x
+
+# ====================================================================================================================
+
+class Net(nn.Module):
+    def __init__(self):
+        super(Net, self).__init__()
+        self.conv1 = nn.Conv2d(1, batch_size, 2, 1)
+        self.conv2 = nn.Conv2d(batch_size, 32, 2, 1)
+        self.dropout1 = nn.Dropout(0.25)
+        self.dropout2 = nn.Dropout(0.5)
+        self.fc1 = nn.Linear(18432, 128)
+        self.fc = nn.Linear(128, 10)
+
+    def forward(self, x):
+        x = self.conv1(x)
+        x = nn.ReLU()(x)
+        x = nn.MaxPool2d(2, 1)(x)
+        x = self.dropout1(x)
+        x = self.conv2(x)
+        x = nn.ReLU()(x)
+        x = nn.MaxPool2d(2, 1)(x)
+        x = self.dropout2(x)
+        x = torch.flatten(x, 1)
+        x = self.fc1(x)
+        x = nn.ReLU()(x)
+        x = self.fc(x)
+        output = F.log_softmax(x, dim=1)
+        return output
+
+# ====================================================================================================================
+
+class Mclr_Logistic(nn.Module):
+    def __init__(self, input_dim=1*28*28, num_classes=10):
+        super(Mclr_Logistic, self).__init__()
+        self.fc = nn.Linear(input_dim, num_classes)
+
+    def forward(self, x):
+        x = torch.flatten(x, 1)
+        x = self.fc(x)
+        output = F.log_softmax(x, dim=1)
+        return output
+
+# ====================================================================================================================
+
+class DNN(nn.Module):
+    def __init__(self, input_dim=1*28*28, mid_dim=100, num_classes=10):
+        super(DNN, self).__init__()
+        self.fc1 = nn.Linear(input_dim, mid_dim)
+        self.fc = nn.Linear(mid_dim, num_classes)
+
+    def forward(self, x):
+        x = torch.flatten(x, 1)
+        x = F.relu(self.fc1(x))
+        x = self.fc(x)
+        x = F.log_softmax(x, dim=1)
+        return x
+
+# ====================================================================================================================
+
+class CifarNet(nn.Module):
+    def __init__(self, num_classes=10):
+        super(CifarNet, self).__init__()
+        self.conv1 = nn.Conv2d(3, 6, 5)
+        self.pool = nn.MaxPool2d(2, 2)
+        self.conv2 = nn.Conv2d(6, batch_size, 5)
+        self.fc1 = nn.Linear(batch_size * 5 * 5, 120)
+        self.fc2 = nn.Linear(120, 84)
+        self.fc = nn.Linear(84, num_classes)
+
+    def forward(self, x):
+        x = self.pool(F.relu(self.conv1(x)))
+        x = self.pool(F.relu(self.conv2(x)))
+        x = x.view(-1, batch_size * 5 * 5)
+        x = F.relu(self.fc1(x))
+        x = F.relu(self.fc2(x))
+        x = self.fc(x)
+        x = F.log_softmax(x, dim=1)
+        return x
+
+# ====================================================================================================================
+
+def init_weights(m):
+    classname = m.__class__.__name__
+    if classname.find('Conv2d') != -1 or classname.find('ConvTranspose2d') != -1:
+        nn.init.kaiming_uniform_(m.weight)
+        nn.init.zeros_(m.bias)
+    elif classname.find('BatchNorm') != -1:
+        nn.init.normal_(m.weight, 1.0, 0.02)
+        nn.init.zeros_(m.bias)
+    elif classname.find('Linear') != -1:
+        nn.init.xavier_normal_(m.weight)
+        nn.init.zeros_(m.bias)
+
+class LeNet(nn.Module):
+    def __init__(self, feature_dim=50*4*4, bottleneck_dim=256, num_classes=10, iswn=None):
+        super(LeNet, self).__init__()
+
+        self.conv_params = nn.Sequential(
+            nn.Conv2d(1, 20, kernel_size=5),
+            nn.MaxPool2d(2),
+            nn.ReLU(),
+            nn.Conv2d(20, 50, kernel_size=5),
+            nn.Dropout2d(p=0.5),
+            nn.MaxPool2d(2),
+            nn.ReLU(),
+        )
+        self.bn = nn.BatchNorm1d(bottleneck_dim, affine=True)
+        self.dropout = nn.Dropout(p=0.5)
+        self.bottleneck = nn.Linear(feature_dim, bottleneck_dim)
+        self.bottleneck.apply(init_weights)
+        self.fc = nn.Linear(bottleneck_dim, num_classes)
+        if iswn == "wn":
+            self.fc = nn.utils.weight_norm(self.fc, name="weight")
+        self.fc.apply(init_weights)
+
+    def forward(self, x):
+        x = self.conv_params(x)
+        x = x.view(x.size(0), -1)
+        x = self.bottleneck(x)
+        x = self.bn(x)
+        x = self.dropout(x)
+        x = self.fc(x)
+        x = F.log_softmax(x, dim=1)
+        return x
+
+# ====================================================================================================================
+
+class LSTMNet(nn.Module):
+    def __init__(self, hidden_dim, num_layers=2, bidirectional=False, dropout=0.2, 
+                padding_idx=0, vocab_size=98635, num_classes=10):
+        super().__init__()
+
+        self.dropout = nn.Dropout(dropout)
+        self.embedding = nn.Embedding(vocab_size, hidden_dim, padding_idx)
+        self.lstm = nn.LSTM(input_size=hidden_dim, 
+                            hidden_size=hidden_dim, 
+                            num_layers=num_layers, 
+                            bidirectional=bidirectional, 
+                            dropout=dropout, 
+                            batch_first=True)
+        dims = hidden_dim*2 if bidirectional else hidden_dim
+        self.fc = nn.Linear(dims, num_classes)
+
+    def forward(self, x):
+        text, text_lengths = x
+        
+        embedded = self.embedding(text)
+        
+        #pack sequence
+        packed_embedded = nn.utils.rnn.pack_padded_sequence(embedded, text_lengths, batch_first=True, enforce_sorted=False)
+        packed_output, (hidden, cell) = self.lstm(packed_embedded)
+
+        #unpack sequence
+        out, out_lengths = nn.utils.rnn.pad_packed_sequence(packed_output, batch_first=True)
+
+        out = torch.relu_(out[:,-1,:])
+        out = self.dropout(out)
+        out = self.fc(out)
+        out = F.log_softmax(out, dim=1)
+            
+        return out
+
+# ====================================================================================================================
+
+class fastText(nn.Module):
+    def __init__(self, hidden_dim, padding_idx=0, vocab_size=98635, num_classes=10):
+        super(fastText, self).__init__()
+        
+        # Embedding Layer
+        self.embedding = nn.Embedding(vocab_size, hidden_dim, padding_idx)
+        
+        # Hidden Layer
+        self.fc1 = nn.Linear(hidden_dim, hidden_dim)
+        
+        # Output Layer
+        self.fc = nn.Linear(hidden_dim, num_classes)
+        
+    def forward(self, x):
+        text, text_lengths = x
+
+        embedded_sent = self.embedding(text)
+        h = self.fc1(embedded_sent.mean(1))
+        z = self.fc(h)
+        out = F.log_softmax(z, dim=1)
+
+        return out
+
+# ====================================================================================================================
+
+class TextCNN(nn.Module):
+    def __init__(self, hidden_dim, num_channels=100, kernel_size=[3,4,5], max_len=200, dropout=0.8, 
+                padding_idx=0, vocab_size=98635, num_classes=10):
+        super(TextCNN, self).__init__()
+        
+        # Embedding Layer
+        self.embedding = nn.Embedding(vocab_size, hidden_dim, padding_idx)
+        
+        # This stackoverflow thread clarifies how conv1d works
+        # https://stackoverflow.com/questions/46503816/keras-conv1d-layer-parameters-filters-and-kernel-size/46504997
+        self.conv1 = nn.Sequential(
+            nn.Conv1d(in_channels=hidden_dim, out_channels=num_channels, kernel_size=kernel_size[0]),
+            nn.ReLU(),
+            nn.MaxPool1d(max_len - kernel_size[0]+1)
+        )
+        self.conv2 = nn.Sequential(
+            nn.Conv1d(in_channels=hidden_dim, out_channels=num_channels, kernel_size=kernel_size[1]),
+            nn.ReLU(),
+            nn.MaxPool1d(max_len - kernel_size[1]+1)
+        )
+        self.conv3 = nn.Sequential(
+            nn.Conv1d(in_channels=hidden_dim, out_channels=num_channels, kernel_size=kernel_size[2]),
+            nn.ReLU(),
+            nn.MaxPool1d(max_len - kernel_size[2]+1)
+        )
+        
+        self.dropout = nn.Dropout(dropout)
+        
+        # Fully-Connected Layer
+        self.fc = nn.Linear(num_channels*len(kernel_size), num_classes)
+        
+    def forward(self, x):
+        text, text_lengths = x
+
+        embedded_sent = self.embedding(text).permute(0,2,1)
+        
+        conv_out1 = self.conv1(embedded_sent).squeeze(2)
+        conv_out2 = self.conv2(embedded_sent).squeeze(2)
+        conv_out3 = self.conv3(embedded_sent).squeeze(2)
+        
+        all_out = torch.cat((conv_out1, conv_out2, conv_out3), 1)
+        final_feature_map = self.dropout(all_out)
+        out = self.fc(final_feature_map)
+        out = F.log_softmax(out, dim=1)
+
+        return out
+
+
+
+================================================================================
+ARQUIVO: system\flcore\trainmodel\resnet.py
+================================================================================
+
+# PFLlib: Personalized Federated Learning Algorithm Library
+# Copyright (C) 2021  Jianqing Zhang
+
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+
+# You should have received a copy of the GNU General Public License along
+# with this program; if not, write to the Free Software Foundation, Inc.,
+# 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+
+import torch.nn as nn
+from torch import Tensor
+from typing import Any, Callable, List, Optional
+
+
+def conv3x3(in_planes: int, out_planes: int, stride: int = 1, groups: int = 1, dilation: int = 1) -> nn.Conv2d:
+    """3x3 convolution with padding"""
+    return nn.Conv2d(in_planes, out_planes, kernel_size=3, stride=stride,
+                     padding=dilation, groups=groups, bias=False, dilation=dilation)
+
+
+def conv1x1(in_planes: int, out_planes: int, stride: int = 1) -> nn.Conv2d:
+    """1x1 convolution"""
+    return nn.Conv2d(in_planes, out_planes, kernel_size=1, stride=stride, bias=False)
+
+
+class BasicBlock(nn.Module):
+    expansion: int = 1
+
+    def __init__(
+        self,
+        inplanes: int,
+        planes: int,
+        stride: int = 1,
+        downsample: Optional[nn.Module] = None,
+        groups: int = 1,
+        base_width: int = 64,
+        dilation: int = 1,
+        norm_layer: Optional[Callable[..., nn.Module]] = None, 
+        has_bn = True,
+    ) -> None:
+        super(BasicBlock, self).__init__()
+        if norm_layer is None:
+            norm_layer = nn.BatchNorm2d
+        if groups != 1 or base_width != 64:
+            raise ValueError('BasicBlock only supports groups=1 and base_width=64')
+        if dilation > 1:
+            raise NotImplementedError("Dilation > 1 not supported in BasicBlock")
+        self.conv1 = conv3x3(inplanes, planes, stride)
+        if has_bn:
+            self.bn2 = norm_layer(planes)
+        else:
+            self.bn2 = nn.Identity()
+        self.relu = nn.ReLU(inplace=True)
+        self.conv2 = conv3x3(planes, planes)
+        if has_bn:
+            self.bn3 = norm_layer(planes)
+        else:
+            self.bn3 = nn.Identity()
+        self.downsample = downsample
+        self.stride = stride
+
+    def forward(self, x: Tensor) -> Tensor:
+        identity = x
+
+        out = self.conv1(x)
+        out = self.bn2(out)
+        out = self.relu(out)
+
+        out = self.conv2(out)
+        out = self.bn3(out)
+
+        if self.downsample is not None:
+            identity = self.downsample(x)
+
+        out += identity
+        out = self.relu(out)
+
+        return out
+    
+
+class Bottleneck(nn.Module):
+    # Bottleneck in torchvision places the stride for downsampling at 3x3 convolution(self.conv2)
+    # while original implementation places the stride at the first 1x1 convolution(self.conv1)
+    # according to "Deep residual learning for image recognition" https://arxiv.org/abs/1512.03385.
+    # This variant is also known as ResNet V1.5 and improves accuracy according to
+    # https://ngc.nvidia.com/catalog/model-scripts/nvidia:resnet_50_v1_5_for_pytorch.
+
+    expansion: int = 4
+
+    def __init__(
+        self,
+        inplanes: int,
+        planes: int,
+        stride: int = 1,
+        downsample: Optional[nn.Module] = None,
+        groups: int = 1,
+        base_width: int = 64,
+        dilation: int = 1,
+        norm_layer: Optional[Callable[..., nn.Module]] = None,
+        has_bn = True,
+    ) -> None:
+        super().__init__()
+        if norm_layer is None:
+            norm_layer = nn.BatchNorm2d
+        width = int(planes * (base_width / 64.0)) * groups
+        # Both self.conv2 and self.downsample layers downsample the input when stride != 1
+        self.conv1 = conv1x1(inplanes, width)
+        if has_bn:
+            self.bn1 = norm_layer(width)
+        else:
+            self.bn1 = nn.Identity()
+        self.conv2 = conv3x3(width, width, stride, groups, dilation)
+        if has_bn:
+            self.bn2 = norm_layer(width)
+        else:
+            self.bn2 = nn.Identity()
+        self.conv3 = conv1x1(width, planes * self.expansion)
+        if has_bn:
+            self.bn3 = norm_layer(planes * self.expansion)
+        else:
+            self.bn3 = nn.Identity()
+        self.relu = nn.ReLU(inplace=True)
+        self.downsample = downsample
+        self.stride = stride
+
+    def forward(self, x: Tensor) -> Tensor:
+        identity = x
+
+        out = self.conv1(x)
+        out = self.bn1(out)
+        out = self.relu(out)
+
+        out = self.conv2(out)
+        out = self.bn2(out)
+        out = self.relu(out)
+
+        out = self.conv3(out)
+        out = self.bn3(out)
+
+        if self.downsample is not None:
+            identity = self.downsample(x)
+
+        out += identity
+        out = self.relu(out)
+
+        return out
+    
+
+class ResNet(nn.Module):
+
+    def __init__(
+        self,
+        block: BasicBlock,
+        layers: List[int],
+        features: List[int] = [64, 128, 256, 512],
+        num_classes: int = 1000,
+        zero_init_residual: bool = False,
+        groups: int = 1,
+        width_per_group: int = 64,
+        replace_stride_with_dilation: Optional[List[bool]] = None,
+        norm_layer: Optional[Callable[..., nn.Module]] = None, 
+        has_bn = True,
+        bn_block_num = 4, 
+    ) -> None:
+        super(ResNet, self).__init__()
+        if norm_layer is None:
+            norm_layer = nn.BatchNorm2d
+        self._norm_layer = norm_layer
+
+        self.inplanes = 64
+        self.dilation = 1
+        if replace_stride_with_dilation is None:
+            replace_stride_with_dilation = [False, False, False]
+        if len(replace_stride_with_dilation) != 3:
+            raise ValueError("replace_stride_with_dilation should be None "
+                             "or a 3-element tuple, got {}".format(replace_stride_with_dilation))
+        self.groups = groups
+        self.base_width = width_per_group
+        self.conv1 = nn.Conv2d(3, self.inplanes, kernel_size=7, stride=2, padding=3, bias=False)
+        if has_bn:
+            self.bn1 = norm_layer(self.inplanes)
+        else:
+            self.bn1 = nn.Identity()
+        self.relu = nn.ReLU(inplace=True)
+        self.maxpool = nn.MaxPool2d(kernel_size=3, stride=2, padding=1)
+
+        self.layers = []
+        self.layers.extend(self._make_layer(block, 64, layers[0], has_bn=has_bn and (bn_block_num > 0)))
+        for num in range(1, len(layers)):
+            self.layers.extend(self._make_layer(block, features[num], layers[num], stride=2,
+                                       dilate=replace_stride_with_dilation[num-1], 
+                                       has_bn=has_bn and (num < bn_block_num)))
+
+        for i, layer in enumerate(self.layers):
+            setattr(self, f'layer_{i}', layer)
+
+        self.avgpool = nn.Sequential(
+            nn.AdaptiveAvgPool2d((1, 1)),
+            nn.Flatten()
+        )
+        self.fc = nn.Linear(features[len(layers)-1] * block.expansion, num_classes)
+
+        # self.fc = nn.Sequential(
+        #     nn.AdaptiveAvgPool2d((1, 1)), 
+        #     nn.Flatten(), 
+        #     nn.Linear(features[len(layers)-1] * block.expansion, num_classes)
+        # )
+
+        for m in self.modules():
+            if isinstance(m, nn.Conv2d):
+                nn.init.kaiming_normal_(m.weight, mode='fan_out', nonlinearity='relu')
+            elif isinstance(m, (nn.BatchNorm2d, nn.GroupNorm)):
+                nn.init.constant_(m.weight, 1)
+                nn.init.constant_(m.bias, 0)
+
+        if zero_init_residual:
+            for m in self.modules():
+                if isinstance(m, Bottleneck) and m.bn3.weight is not None:
+                    nn.init.constant_(m.bn3.weight, 0)  # type: ignore[arg-type]
+                elif isinstance(m, BasicBlock) and m.bn2.weight is not None:
+                    nn.init.constant_(m.bn2.weight, 0)  # type: ignore[arg-type]
+
+    def _make_layer(self, block: BasicBlock, planes: int, blocks: int,
+                    stride: int = 1, dilate: bool = False, has_bn=True) -> List:
+        norm_layer = self._norm_layer
+        downsample = None
+        previous_dilation = self.dilation
+        if dilate:
+            self.dilation *= stride
+            stride = 1
+        if stride != 1 or self.inplanes != planes * block.expansion:
+            if has_bn:
+                downsample = nn.Sequential(
+                    conv1x1(self.inplanes, planes * block.expansion, stride),
+                    norm_layer(planes * block.expansion),
+                )
+            else:
+                downsample = nn.Sequential(
+                    conv1x1(self.inplanes, planes * block.expansion, stride),
+                    nn.Identity(),
+                )
+
+        layers = []
+        layers.append(block(self.inplanes, planes, stride, downsample, self.groups,
+                            self.base_width, previous_dilation, norm_layer, has_bn))
+        self.inplanes = planes * block.expansion
+        for _ in range(1, blocks):
+            layers.append(block(self.inplanes, planes, groups=self.groups,
+                                base_width=self.base_width, dilation=self.dilation,
+                                norm_layer=norm_layer, has_bn=has_bn))
+
+        return layers
+
+    def _forward_impl(self, x: Tensor) -> Tensor:
+        x = self.conv1(x)
+        x = self.bn1(x)
+        x = self.relu(x)
+        x = self.maxpool(x)
+
+        for i in range(len(self.layers)):
+            layer = getattr(self, f'layer_{i}')
+            x = layer(x)
+
+        x = self.avgpool(x)
+        x = self.fc(x)
+
+        return x
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self._forward_impl(x)
+
+
+def resnet152(**kwargs: Any) -> ResNet: 
+    return ResNet(Bottleneck, [3, 8, 36, 3], **kwargs)
+
+def resnet101(**kwargs: Any) -> ResNet: 
+    return ResNet(Bottleneck, [3, 4, 23, 3], **kwargs)
+
+def resnet50(**kwargs: Any) -> ResNet: 
+    return ResNet(Bottleneck, [3, 4, 6, 3], **kwargs)
+
+def resnet34(**kwargs: Any) -> ResNet: 
+    return ResNet(BasicBlock, [3, 4, 6, 3], **kwargs)
+
+def resnet18(**kwargs: Any) -> ResNet: # 18 = 2 + 2 * (2 + 2 + 2 + 2)
+    return ResNet(BasicBlock, [2, 2, 2, 2], **kwargs)
+
+def resnet10(**kwargs: Any) -> ResNet: # 10 = 2 + 2 * (1 + 1 + 1 + 1)
+    return ResNet(BasicBlock, [1, 1, 1, 1], **kwargs)
+
+def resnet8(**kwargs: Any) -> ResNet: # 8 = 2 + 2 * (1 + 1 + 1)
+    return ResNet(BasicBlock, [1, 1, 1], **kwargs)
+
+def resnet6(**kwargs: Any) -> ResNet: # 6 = 2 + 2 * (1 + 1)
+    return ResNet(BasicBlock, [1, 1], **kwargs)
+
+def resnet4(**kwargs: Any) -> ResNet: # 4 = 2 + 2 * (1)
+    return ResNet(BasicBlock, [1], **kwargs)
+
+
+
+================================================================================
+ARQUIVO: system\flcore\trainmodel\transformer.py
+================================================================================
+
+# PFLlib: Personalized Federated Learning Algorithm Library
+# Copyright (C) 2021  Jianqing Zhang
+
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+
+# You should have received a copy of the GNU General Public License along
+# with this program; if not, write to the Free Software Foundation, Inc.,
+# 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+
+import math
+import torch
+from torch.nn import TransformerEncoder, TransformerEncoderLayer
+from torch import nn, Tensor
+
+        
+# https://pytorch.org/tutorials/beginner/transformer_tutorial.html
+class PositionalEncoding(nn.Module):
+
+    def __init__(self, d_model: int, dropout: float = 0.1, max_len: int = 5000):
+        super().__init__()
+        self.dropout = nn.Dropout(p=dropout)
+
+        position = torch.arange(max_len).unsqueeze(1)
+        div_term = torch.exp(torch.arange(0, d_model, 2) * (-math.log(10000.0) / d_model))
+        pe = torch.zeros(1, max_len, d_model)
+        pe[0, :, 0::2] = torch.sin(position * div_term)
+        pe[0, :, 1::2] = torch.cos(position * div_term)
+        self.register_buffer('pe', pe)
+
+    def forward(self, x: Tensor) -> Tensor:
+        """
+        Args:
+            x: Tensor, shape [batch_size, seq_len, d_model]
+        """
+        x = x + self.pe[:, :x.size(1)]
+        return self.dropout(x)
+
+class TransformerModel(nn.Module):
+
+    def __init__(self, ntoken: int, d_model: int, nhead: int, nlayers: int, 
+                 num_classes: int, dropout: float = 0.5, max_len: int = 200):
+        super().__init__()
+        self.model_type = 'Transformer'
+        self.pos_encoder = PositionalEncoding(d_model, dropout, max_len)
+        encoder_layers = TransformerEncoderLayer(d_model, nhead, d_model, dropout, batch_first=True)
+        self.encoder = TransformerEncoder(encoder_layers, nlayers)
+        self.embedding = nn.Embedding(ntoken, d_model)
+        self.hidden_dim = d_model
+        self.fc = nn.Linear(d_model, num_classes)
+        self.class_token = nn.Parameter(torch.zeros(1, 1, d_model)) # the [CLS] token
+
+        self.init_weights()
+
+    def init_weights(self) -> None:
+        initrange = 0.1
+        self.embedding.weight.data.uniform_(-initrange, initrange)
+        self.fc.bias.data.zero_()
+        self.fc.weight.data.uniform_(-initrange, initrange)
+
+    def forward(self, src: Tensor) -> Tensor:
+        src, _ = src
+        """
+        Args:
+            src: Tensor, shape [batch_size, seq_len, d_model]
+
+        Returns:
+            output Tensor of shape [batch_size, num_classes]
+        """
+        x = self.embedding(src)
+        x = self.pos_encoder(x)
+
+        # Extend the class token to encompass the entire batch, following the ViT approach in PyTorch
+        n = x.shape[0]
+        batch_class_token = self.class_token.expand(n, -1, -1)
+        x = torch.cat([batch_class_token, x], dim=1)
+
+        x = self.encoder(x)
+        x = x[:, 0]
+        output = self.fc(x)
+
+        return output
+
+
+
+================================================================================
+ARQUIVO: system\flcore\optimizers\fedoptimizer.py
+================================================================================
+
+# PFLlib: Personalized Federated Learning Algorithm Library
+# Copyright (C) 2021  Jianqing Zhang
+
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+
+# You should have received a copy of the GNU General Public License along
+# with this program; if not, write to the Free Software Foundation, Inc.,
+# 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+
+import torch
+from torch.optim import Optimizer
+
+
+class PerAvgOptimizer(Optimizer):
+    def __init__(self, params, lr):
+        defaults = dict(lr=lr)
+        super(PerAvgOptimizer, self).__init__(params, defaults)
+
+    def step(self, beta=0):
+        for group in self.param_groups:
+            for p in group['params']:
+                if p.grad is None:
+                    continue
+                d_p = p.grad.data
+                if(beta != 0):
+                    p.data.add_(other=d_p, alpha=-beta)
+                else:
+                    p.data.add_(other=d_p, alpha=-group['lr'])
+
+
+class SCAFFOLDOptimizer(Optimizer):
+    def __init__(self, params, lr):
+        defaults = dict(lr=lr)
+        super(SCAFFOLDOptimizer, self).__init__(params, defaults)
+        self.server_cs = None
+        self.client_cs = None
+
+    def step(self, server_cs=None, client_cs=None, closure=None):
+        if server_cs is None:
+            server_cs = self.server_cs
+        if client_cs is None:
+            client_cs = self.client_cs
+            
+        for group in self.param_groups:
+            for p, sc, cc in zip(group['params'], server_cs, client_cs):
+                if p.grad is None:
+                    continue
+                p.data.add_(other=(p.grad.data + sc - cc), alpha=-group['lr'])
+
+
+class pFedMeOptimizer(Optimizer):
+    def __init__(self, params, lr=0.01, lamda=0.1, mu=0.001):
+        defaults = dict(lr=lr, lamda=lamda, mu=mu)
+        super(pFedMeOptimizer, self).__init__(params, defaults)
+
+    def step(self, local_model, device):
+        group = None
+        weight_update = local_model.copy()
+        for group in self.param_groups:
+            for p, localweight in zip(group['params'], weight_update):
+                localweight = localweight.to(device)
+                # approximate local model
+                p.data = p.data - group['lr'] * (p.grad.data + group['lamda'] * (p.data - localweight.data) + group['mu'] * p.data)
+
+        return group['params']
+
+
+class APFLOptimizer(Optimizer):
+    def __init__(self, params, lr):
+        defaults = dict(lr=lr)
+        super(APFLOptimizer, self).__init__(params, defaults)
+
+    def step(self, beta=1, n_k=1):
+        for group in self.param_groups:
+            for p in group['params']:
+                if p.grad is None:
+                    continue
+                d_p = beta * n_k * p.grad.data
+                p.data.add_(-group['lr'], d_p)
+
+
+class PerturbedGradientDescent(Optimizer):
+    def __init__(self, params, lr=0.01, mu=0.0):
+        default = dict(lr=lr, mu=mu)
+        super().__init__(params, default)
+
+    @torch.no_grad()
+    def step(self, global_params, device):
+        for group in self.param_groups:
+            for p, g in zip(group['params'], global_params):
+                g = g.to(device)
+                d_p = p.grad.data + group['mu'] * (p.data - g.data)
+                p.data.add_(d_p, alpha=-group['lr'])
+
+
